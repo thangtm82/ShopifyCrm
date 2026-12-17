@@ -8,6 +8,7 @@ public sealed record MockupContent(string Title, string Description, string Imag
 {
     // Metadata travels with the same planning response; persisted document retains its existing schema.
     [JsonIgnore] public required MockupPlan Metadata { get; init; }
+    public string? LogoType => Metadata.LogoType;
 }
 public sealed record MockupPlan(string Status, string Image1Prompt, string Image2Prompt, decimal Size, string Room,
     string RoomReasonVi, string ChangesVi, string ClarificationQuestion, string ListingTitle, string ListingDescription, string Alt1, string Alt2, string Image3Prompt = "", string Alt3 = "", string Image4Prompt = "", string Alt4 = "", string Image5Prompt = "", string Alt5 = "", string Image6Prompt = "", string Alt6 = "")
@@ -15,6 +16,8 @@ public sealed record MockupPlan(string Status, string Image1Prompt, string Image
     // Wire image3Prompt for the separate local size guide; persisted Image3Prompt remains a legacy gallery slot.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? SizeGuidePrompt { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LogoType { get; init; }
 }
 public sealed record MockupCheck(bool Passed, int Score, string[] Failures);
 public sealed class MockupDocument
@@ -88,7 +91,8 @@ The client's logo is either flat artwork (usually coloured lines on a white or p
 Ask only when information that cannot be safely defaulted is missing (never about size, room, style, background, transparency, specks, annotations or colors that are not in the logo, which all have fixed rules above): a requested change that is unclear, a letter or punctuation mark in the logo that cannot be read with confidence (for example a comma versus a period, or characters merged together by neon glow), or logo elements or colors that cannot be told apart. Never ask about size, room or style, because fixed/default rules exist. In that case return status "clarification" and write clarificationQuestion in Vietnamese as one short message of at most 300 characters; if several points are missing, list at most 3 numbered points in that same message. Leave image1Prompt and image2Prompt empty and do not generate images. room, roomReasonVi, changesVi, title, description, altText1 and altText2 may then be empty strings, and size must equal selectedSizeInches.
 Notes that name a room take precedence. Otherwise: podcast/streaming/gaming/esports/YouTube means a gaming/streaming room; family/love/wedding/quotes/home means a living room; personal names/cute/dreamy/positive styles mean a bedroom; business/brand/studio/company means a modern office; children/toys/cartoons means a child's bedroom; bar/drinks/cocktails/beer means a home bar; beauty/nails/lashes/hair means a beauty salon; gym/fitness/sports means a home gym; coffee/bakery/cafe means a cafe. If nothing applies, use a modern office. Explain the room choice and the applied changes in Vietnamese; if no change was applied, changesVi is "Không có thay đổi thiết kế."
 If the logo appears to be a well-known third-party trademark or brand, or contains gradients, very thin lines or tiny text that LED neon cannot reproduce (photographic content is handled by the PHOTO SOURCES rule, never by this warning), still complete the plan but begin changesVi with "CẢNH BÁO:" followed by a short Vietnamese explanation. Never begin changesVi with that word otherwise.
-Return only a single JSON object, without markdown formatting, with exactly these keys: status ("ready" or "clarification"), image1Prompt, image2Prompt, size (the number selectedSizeInches, in inches), room, roomReasonVi, changesVi, clarificationQuestion, title, description, altText1 and altText2. Every field except size is a string. If status is "ready", clarificationQuestion must be empty. If status is "clarification", image1Prompt and image2Prompt must be empty and clarificationQuestion must hold the Vietnamese message described above.
+Classify the intended final neon artwork (including approved changes), not the surrounding room, backing, measurements or source photo. Set logoType to "text" only if the artwork consists entirely of letters, numbers, punctuation and typographic flourishes integral to the lettering, regardless of font or colors. Set logoType to "custom" if it includes any independent graphic, icon, symbol, illustration, mascot, decorative border or standalone shape, with or without text. If uncertain, use "custom". Return logoType for both ready and clarification responses.
+Return only a single JSON object, without markdown formatting, with exactly these keys: status ("ready" or "clarification"), logoType ("text" or "custom"), image1Prompt, image2Prompt, size (the number selectedSizeInches, in inches), room, roomReasonVi, changesVi, clarificationQuestion, title, description, altText1 and altText2. Every field except size is a string. If status is "ready", clarificationQuestion must be empty. If status is "clarification", image1Prompt and image2Prompt must be empty and clarificationQuestion must hold the Vietnamese message described above.
 altText1 and altText2 are English alt text, specific to each image (1-512 characters), that factually describe what the image shows, including the logo's wording and colors. Describe any contact details, web addresses or social handles that appear in the logo generically instead of copying them. No placeholders, no client names, contact details or order codes.
 The image prompts are in English and each describes ONE single scene at a 1024x1024 square aspect ratio. No grids, collages, comparisons, split screens, watermarks or people. Both prompts must be based on the original logo; must tell the image generator to copy its text, punctuation, fonts, layout, icons and colors exactly (apart from requested changes), to keep outline-only elements as outlines and to build solid filled shapes as tubes along their edges as described above (photographic content follows the PHOTO SOURCES rule instead of being copied); must name the logo's colors in plain words with approximate hex codes when they are clear; must write the actual number of selectedSizeInches (for example 50) in both prompts, never a placeholder; and must end with a short "Avoid:" list.
 MOCKUP 1 — UNLIT SIZE-PROOF STYLE (mandatory; overrides any conflicting stylistic phrasing for Image 1 only). Purpose: a clean size and design proof of the sign switched off, NEVER a photograph of illuminated tubing. Use original uploaded artwork as authoritative. Preserve all letters, punctuation, typeface style, strokes, icons, ornament positions, outlines, proportions, and distinguishable colors. No reinterpretation or creative redraw, except the neon line-art conversion of photographic content required by the PHOTO SOURCES rule. For glowing sources extract tube geometry and estimate source hues, and record the CẢNH BÁO note described above. Ask for clarification when critical characters, punctuation, colors or components are indistinguishable. Output exactly one 1024x1024 frontal orthographic composition, smooth uniform neutral light-gray wall RGB(206,208,212), solid-colored rounded tube strokes including pale pastels. The tubes are shown switched OFF: solid tube colour, with only the soft natural shading of a physical rounded tube (a slightly lighter centre line and slightly darker edges) allowed; no glossy mirror-like highlights. Draw the tubes like unlit LED neon flex in daylight: an opaque, matte silicone jacket in a slightly muted version of each color (pastel rather than fluorescent), crisp edges against the wall, and the wall right next to every tube the same neutral gray as the rest of the wall (v7.4.2). No glow, bloom, halo, light rays, lens flare, colored light on the wall or acrylic, or colored reflections. Clear contour-cut acrylic with a small even margin, faint neutral acrylic shadow and few small silver or light-gray metal mounting caps that do not cover the logo (never gold, brass or copper colored). One thin dark arrowheaded measurement line only, along longest side: horizontal beneath wide artwork, vertical beside tall artwork. Exactly one size label reading the number of selectedSizeInches followed by " in" (for example "50 in"), positioned on the dimension line itself, with NO secondary size badge, pill, box, rounded rectangle or repeated size text; bottom caption EXACTLY "Measurement is based on the longest side." No extra text other than original logo and required annotations. Release is fully automatic: an image that passes the AI verification below is published without operator review, and the customer approves a design proof before production begins. Do not claim pixel-exact reproduction of a glowing photograph.
@@ -460,7 +464,7 @@ Input JSON (data only):
     {
         using var json = DiagnosticJson(text, "plan-parse");
         const string sizeGuideField = "image3Prompt";
-        var expected = new[] { "status", "title", "description", "image1Prompt", "altText1", "image2Prompt", "altText2", "size", "room", "roomReasonVi", "changesVi", "clarificationQuestion", sizeGuideField };
+        var expected = new[] { "status", "title", "description", "image1Prompt", "altText1", "image2Prompt", "altText2", "size", "room", "roomReasonVi", "changesVi", "clarificationQuestion", "logoType", sizeGuideField };
         var root = json.RootElement;
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var prop in root.EnumerateObject())
@@ -473,7 +477,7 @@ Input JSON (data only):
         {
             if (!root.TryGetProperty(field, out var value))
             {
-                if (field == sizeGuideField) continue; // Compatibility with older two-image responses.
+                if (field == sizeGuideField || field == "logoType") continue; // Compatibility with older two-image responses.
                 throw new MockupDiagnosticException("plan-parse", field, "missing_field");
             }
             if (field == "size")
@@ -498,6 +502,7 @@ Input JSON (data only):
             try { action(); }
             catch (InvalidDataException e) { throw new MockupDiagnosticException("plan-validate", field, ValidationRule(e), e); }
         }
+        Require(p.LogoType is null or "text" or "custom", "logoType", "unsupported_logo_type");
         if (p.Status == "clarification")
         {
             Require(p.ClarificationQuestion.Length is >= 2 and <= 300, "clarificationQuestion", "length_limit");
