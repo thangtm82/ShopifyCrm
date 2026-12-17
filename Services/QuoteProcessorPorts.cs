@@ -1,0 +1,146 @@
+using Microsoft.Extensions.DependencyInjection;
+using ShopifyCrm.Models;
+
+namespace ShopifyCrm.Services;
+
+public interface IQuoteProcessorRuntime
+{
+    Task<bool> StepAsync(CrmDbContext db, long quoteId, CancellationToken ct);
+}
+
+// Network boundaries stay replaceable in runtime harnesses; ProcessJobAsync remains production path.
+public interface IQuoteSourcePort { Task<byte[]> DownloadAsync(string url, CancellationToken ct); }
+public interface IQuoteAiPort
+{
+    Task<MockupContent> PlanAsync(string prompt, string imageUrl, CancellationToken ct);
+    Task<string> RewriteAsync(string prompt, string imageUrl, CancellationToken ct);
+    Task<string> VerifyAsync(string policy, string originalUrl, byte[] png, CancellationToken ct);
+}
+public interface IQuoteImagePort { Task<byte[]> GenerateAsync(byte[] source, string prompt, CancellationToken ct); }
+public interface IQuoteShopifyPort
+{
+    Task<ShopifyGraphQL.UploadResult> CreateAsync(string title, string description, IReadOnlyList<ShopifyGraphQL.Image> images, CancellationToken ct, string email, Func<JobTimeline.Signal, Task> progress, string notes, string? copyContract);
+    Task<ShopifyGraphQL.PublicationResult> PublishAsync(ShopifyGraphQL.Product product, CancellationToken ct, Func<JobTimeline.Signal, Task> progress, string description, string notes, string? copyContract);
+}
+public sealed class ProductionQuoteShopify(Func<ShopifyGraphQL> factory) : IQuoteShopifyPort
+{
+    public Task<ShopifyGraphQL.UploadResult> CreateAsync(string t,string d,IReadOnlyList<ShopifyGraphQL.Image> i,CancellationToken c,string e,Func<JobTimeline.Signal,Task> p,string n,string? x) => factory().CreateFromPngAsync(t,d,i,c,e,p,n,x);
+    public Task<ShopifyGraphQL.PublicationResult> PublishAsync(ShopifyGraphQL.Product p,CancellationToken c,Func<JobTimeline.Signal,Task> x,string d,string n,string? q) => factory().PublishOnlineStoreAsync(p,c,x,d,n,q);
+}
+
+public interface IQuoteMailPort
+{
+    string ProductUrl(string handle);
+    Task<ZohoMailResult> SendAsync(string recipient, string title, string url, QuoteRecord quote, MockupDocument document, CancellationToken ct);
+}
+
+public sealed class ProductionQuoteSource : IQuoteSourcePort
+{
+    public Task<byte[]> DownloadAsync(string url, CancellationToken ct) => SourcePreprocessor.DownloadPublicAsync(url, ct);
+}
+public sealed class ProductionQuoteAi(OpenAIPrompt ai) : IQuoteAiPort
+{
+    public Task<MockupContent> PlanAsync(string p, string u, CancellationToken c) => ai.GetMockupContentAsync(p, u, c);
+    public Task<string> RewriteAsync(string p, string u, CancellationToken c) => ai.RewriteDescriptionAsync(p, u, c);
+    public Task<string> VerifyAsync(string p, string u, byte[] b, CancellationToken c) => ai.VerifyMockupAsync(p, u, b, c);
+}
+public sealed class ProductionQuoteImage : IQuoteImagePort
+{
+    private readonly Func<byte[], string, CancellationToken, Task<byte[]>> chatGptGenerate;
+    private readonly Func<byte[], string, CancellationToken, Task<byte[]>> openAiGenerate;
+    private readonly QuoteImageOptions options;
+
+    public ProductionQuoteImage(Func<ChatGptPrompt> image, Func<OpenAIPrompt> openAi, QuoteImageOptions options)
+    {
+        this.options = options;
+        chatGptGenerate = async (source, prompt, ct) =>
+        {
+            var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".png");
+            await File.WriteAllBytesAsync(path, source, ct);
+            try { return await image().ChatGPTEditGenImageAsync(path, prompt, ct); }
+            finally { File.Delete(path); }
+        };
+        openAiGenerate = (source, prompt, ct) => openAi().GenImageAsync(prompt, SourcePreprocessor.DataUri(source), ct);
+    }
+
+    public ProductionQuoteImage(Func<byte[], string, CancellationToken, Task<byte[]>> chatGptGenerate,
+        Func<byte[], string, CancellationToken, Task<byte[]>> openAiGenerate, QuoteImageOptions options)
+    {
+        this.chatGptGenerate = chatGptGenerate;
+        this.openAiGenerate = openAiGenerate;
+        this.options = options;
+    }
+
+    public async Task<byte[]> GenerateAsync(byte[] source, string prompt, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentException.ThrowIfNullOrWhiteSpace(prompt);
+        options.Validate();
+        ct.ThrowIfCancellationRequested();
+        return options.ValidatedProvider == QuoteImageProvider.OpenAi
+            ? await openAiGenerate(source, prompt, ct)
+            : await chatGptGenerate(source, prompt, ct);
+    }
+}
+
+public enum QuoteImageProvider { ChatGpt, OpenAi }
+
+public sealed class QuoteImageOptions
+{
+    public string Provider { get; set; } = "chatgpt";
+
+    public QuoteImageProvider ValidatedProvider => Provider.Trim().ToLowerInvariant() switch
+    {
+        "chatgpt" => QuoteImageProvider.ChatGpt,
+        "openai" => QuoteImageProvider.OpenAi,
+        _ => throw new InvalidOperationException("QuoteImage:Provider must be 'chatgpt' or 'openai'.")
+    };
+
+    public void Validate() => _ = ValidatedProvider;
+}
+
+public sealed class ProductionQuoteMail(ZohoMailSender mail) : IQuoteMailPort
+{
+    public string ProductUrl(string handle) => mail.ProductUrl(handle);
+    public Task<ZohoMailResult> SendAsync(string r, string t, string u, QuoteRecord q, MockupDocument d, CancellationToken c) => mail.SendAsync(r, t, u, q, d, c);
+}
+
+public interface IQuoteMockupProcessor
+{
+    Task<string> RunManualAsync(long quoteId, CancellationToken ct);
+    Task<bool> StepAsync(CancellationToken ct, long? quoteId = null);
+    Task RetryProductsAsync(CancellationToken ct);
+}
+
+public sealed class QuoteMockupProcessorAdapter(QuoteMockupProcessor processor) : IQuoteMockupProcessor
+{
+    public Task<string> RunManualAsync(long quoteId, CancellationToken ct) => processor.RunManualAsync(quoteId, ct);
+    public Task<bool> StepAsync(CancellationToken ct, long? quoteId = null) => processor.StepAsync(ct, quoteId);
+    public Task RetryProductsAsync(CancellationToken ct) => processor.RetryProductsAsync(ct);
+}
+
+public static class QuoteProcessorRegistration
+{
+    public static IServiceCollection AddQuoteProcessor(this IServiceCollection services)
+    {
+        services.AddScoped<IQuoteSourcePort, ProductionQuoteSource>();
+        services.AddScoped<IQuoteAiPort, ProductionQuoteAi>();
+        services.AddScoped<IQuoteImagePort>(sp => new ProductionQuoteImage(
+            () => sp.GetRequiredService<ChatGptPrompt>(), () => sp.GetRequiredService<OpenAIPrompt>(),
+            sp.GetRequiredService<QuoteImageOptions>()));
+        services.AddScoped<IQuoteMailPort, ProductionQuoteMail>();
+        services.AddScoped<Func<ShopifyGraphQL>>(sp => sp.GetRequiredService<ShopifyGraphQL>);
+        services.AddScoped<IQuoteShopifyPort>(sp => new ProductionQuoteShopify(sp.GetRequiredService<Func<ShopifyGraphQL>>()));
+        services.AddScoped<QuoteMockupProcessor>();
+        services.AddScoped<IQuoteMockupProcessor, QuoteMockupProcessorAdapter>();
+        // Production provider ports resolve through existing concrete DI registrations.
+        return services;
+    }
+}
+
+public sealed class QuoteProcessorRuntimeAdapter : IQuoteProcessorRuntime
+{
+    private readonly Func<CrmDbContext, long, CancellationToken, Task<bool>> execute;
+    public QuoteProcessorRuntimeAdapter(Func<CrmDbContext, long, CancellationToken, Task<bool>> execute) => this.execute = execute;
+    public Task<bool> StepAsync(CrmDbContext db, long quoteId, CancellationToken ct) => execute(db, quoteId, ct);
+}
