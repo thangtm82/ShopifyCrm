@@ -21,11 +21,13 @@ public interface IQuoteShopifyPort
 {
     Task<ShopifyGraphQL.UploadResult> CreateAsync(string title, string description, IReadOnlyList<ShopifyGraphQL.Image> images, CancellationToken ct, string email, Func<JobTimeline.Signal, Task> progress, string notes, string? copyContract);
     Task<ShopifyGraphQL.PublicationResult> PublishAsync(ShopifyGraphQL.Product product, CancellationToken ct, Func<JobTimeline.Signal, Task> progress, string description, string notes, string? copyContract);
+    Task<ShopifyGraphQL.SizeGuideUpload> UploadSizeGuideAsync(string id, byte[] png, CancellationToken ct) => throw new NotSupportedException();
 }
 public sealed class ProductionQuoteShopify(Func<ShopifyGraphQL> factory) : IQuoteShopifyPort
 {
     public Task<ShopifyGraphQL.UploadResult> CreateAsync(string t,string d,IReadOnlyList<ShopifyGraphQL.Image> i,CancellationToken c,string e,Func<JobTimeline.Signal,Task> p,string n,string? x) => factory().CreateFromPngAsync(t,d,i,c,e,p,n,x);
     public Task<ShopifyGraphQL.PublicationResult> PublishAsync(ShopifyGraphQL.Product p,CancellationToken c,Func<JobTimeline.Signal,Task> x,string d,string n,string? q) => factory().PublishOnlineStoreAsync(p,c,x,d,n,q);
+    public Task<ShopifyGraphQL.SizeGuideUpload> UploadSizeGuideAsync(string id, byte[] png, CancellationToken ct) => factory().UploadSizeGuideAsync(id, png, ct);
 }
 
 public interface IQuoteMailPort
