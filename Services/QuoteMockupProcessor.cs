@@ -15,7 +15,7 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
     public async Task<string> RunManualAsync(long quoteId, CancellationToken ct)
     {
         if (quoteId <= 0) throw new ArgumentOutOfRangeException(nameof(quoteId));
-        // One plan + up to three slot1 generation/check pairs + one slot2 generation + creation/publication: at most 10 steps.
+        // One plan + up to three slot1 generation/check pairs + one slot2 generation (including the local size guide) + creation/publication: at most 10 steps.
         // Each step clears tracking, claims with CAS and commits before paid network work.
         for (var i = 0; i < 20; i++)
         {
@@ -81,10 +81,12 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
             var doc = JsonSerializer.Deserialize<MockupDocument>(job.Document, MockupPolicy.Json) ?? throw new InvalidDataException("Missing job.");
             if (MockupPolicy.HasLegacyImages(doc.Plan) || doc.Attempts.Any(x => x.Image is not (1 or 2)) || doc.Product?.ImageKeys.Length > 2)
                 throw new InvalidDataException("Legacy six-image job requires manual reconciliation; stored checkpoints retained.");
+            if (doc.SizeGuide?.State == "in_flight")
+                throw new InvalidDataException("Uncertain size-guide generation requires manual reconciliation.");
             if (!MockupPolicy.SafeUrl(doc.SourceUrl)) throw new MockupDiagnosticException("source-download", "source", "unsafe_url");
             if (previous == "Pending")
             {
-                if (doc.Plan != null || doc.Product != null || doc.Attempts.Count != 0 || doc.Failure != null || doc.CopyRewriteAttempted || doc.CopyRewriteCount != null || doc.CopyRewriteResults != null)
+                if (doc.Plan != null || doc.Product != null || doc.SizeGuide != null || doc.Attempts.Count != 0 || doc.Failure != null || doc.CopyRewriteAttempted || doc.CopyRewriteCount != null || doc.CopyRewriteResults != null)
                     throw new InvalidDataException("Existing checkpoints require manual reconciliation; planning cannot overwrite them.");
                 await JobTimeline.WriteAsync(db, job.QuoteRecordId, "plan", "started", ct);
                 await QuoteWorkflow.ChangeAsync(db, job.QuoteRecordId, QuoteStatus.CreatingMockup,
@@ -120,6 +122,9 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                     changesVi = content.Metadata.ChangesVi,
                     clarificationQuestion = content.Metadata.ClarificationQuestion
                 }, PlanPayloadJson), doc.Notes, validateDescription: false);
+                // Older provider responses may omit the new wire field. New ready jobs still get Image 3.
+                if (plan.Status == "ready" && string.IsNullOrWhiteSpace(plan.SizeGuidePrompt))
+                    plan = plan with { SizeGuidePrompt = "Isolate the illuminated neon sign from Image 2." };
                 doc.Plan = plan;
                 if (plan.Status == "ready" && !replyRequote)
                 {
@@ -215,8 +220,12 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                         doc.Attempts.Add(attempt);
                         JobTimeline.Add(db, job.QuoteRecordId, "generation", "succeeded", image, doc.Attempts.Count(x => x.Image == image));
                         db.MockupArtifacts.Add(new MockupArtifact { QuoteMockupId = job.Id, Key = attempt.Key, Png = bytes });
-                        // Binary + metadata + next state commit together. No files under wwwroot or customer filenames.
-                        job.State = image == 1 ? "VerifyPending" : "Ready"; // Slot2 deliberately has no visual check.
+                        // Generate Image 3 only immediately after a new Image 2, never backfill old completed pairs.
+                        // The side asset uses its own checkpoint/key, never the legacy gallery slot 3.
+                        if (image == 2 && !string.IsNullOrWhiteSpace(plan.SizeGuidePrompt) && doc.SizeGuide == null)
+                            await GenerateSizeGuideAsync(job, doc, plan, attempt, ct, setStep);
+                        // No files under wwwroot or customer filenames.
+                        job.State = image == 1 ? "VerifyPending" : "Ready"; // Slots 2 and 3 have no visual AI check.
                     }
                 }
                 else
@@ -302,7 +311,7 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                 catch (JsonException) { } // Preserve malformed original; safe status history still records failure.
                 if (doc != null)
                 {
-                    int? image = doc.Failure?.Image;
+                    int? image = doc.Failure?.Image ?? (doc.SizeGuide?.State == "in_flight" ? 3 : null);
                     if (image == null)
                     {
                         try { var next = NextImage(doc); if (next is >= 1 and <= 6) image = next; }
@@ -616,6 +625,57 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
         State: "publishpending", Confirmed: { Status: "ACTIVE" } confirmed, AttemptedAt: not null,
         PublicationAttemptedAt: null, Publication: null
     } && ShopifyGraphQL.ValidProductId(confirmed.Id);
+
+    private async Task GenerateSizeGuideAsync(QuoteMockup job, MockupDocument doc, MockupPlan plan,
+        MockupAttempt image2, CancellationToken ct, Action<string> setStep)
+    {
+        // Keep the existing GenerationInFlight claim throughout. Commit Image 2 before the paid third request.
+        // A crash or cancellation after this write leaves a durable uncertain marker and cannot auto-rebill.
+        doc.SizeGuide = new("in_flight");
+        JobTimeline.Add(db, job.QuoteRecordId, "generation", "started", 3, 1);
+        job.Document = JsonSerializer.Serialize(doc, MockupPolicy.Json);
+        await db.SaveChangesAsync(ct);
+
+        setStep("generation-reference");
+        var artifacts = await db.MockupArtifacts.AsNoTracking()
+            .Where(x => x.QuoteMockupId == job.Id).ToListAsync(ct);
+        if (!MockupPolicy.ArtifactsReady(doc, artifacts))
+            throw new InvalidDataException("Both valid gallery artifacts are required before generating the size guide.");
+        var reference = artifacts.Single(x => x.Key == image2.Key).Png;
+        var prompt = MockupPolicy.SizeGuideGenerationPrompt(plan);
+
+        byte[]? png = null;
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            setStep("generation-request");
+            var provider = imagePort ?? throw new InvalidOperationException("IQuoteImagePort is required for quote image generation.");
+            png = await provider.GenerateAsync(reference, prompt, ct);
+            ct.ThrowIfCancellationRequested();
+            setStep("generation-output");
+            // File integrity only; no AI verification or synthetic visual check.
+            MockupPolicy.RequireArtifact(png, "generation-output");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (ex is not (System.Data.Common.DbException or DbUpdateException or JobTimeline.PersistenceFailure))
+        {
+            // A failed optional asset must not discard Image 1/2 or trigger another paid request.
+            png = null;
+            var code = GenerationFailureReason(ex);
+            doc.SizeGuide = new("failed", Reason: code);
+            JobTimeline.AddFailure(db, job.QuoteRecordId, new("generation", "failed", 3, 1, Code: code));
+            log.LogWarning("Local size guide failed for job {JobId} ({Code}); continuing with the existing product image pair.", job.Id, code);
+        }
+        if (png != null)
+        {
+            var key = Guid.NewGuid().ToString("N");
+            db.MockupArtifacts.Add(new MockupArtifact { QuoteMockupId = job.Id, Key = key, Png = png });
+            doc.SizeGuide = new("generated", key);
+            JobTimeline.Add(db, job.QuoteRecordId, "generation", "succeeded", 3, 1);
+        }
+        job.Document = JsonSerializer.Serialize(doc, MockupPolicy.Json);
+        await db.SaveChangesAsync(ct); // Commit local asset and result before any Shopify work.
+    }
 
     private async Task<byte[]> GenerateImageAsync(MockupDocument doc, long jobId, string prompt, CancellationToken ct, Action<string> setStep)
     {
