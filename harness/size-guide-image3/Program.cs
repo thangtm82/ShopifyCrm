@@ -43,4 +43,10 @@ Check(MockupPolicy.HasLegacyImages(plan with { Image3Prompt = "old gallery slot"
 Check(!MockupPolicy.HasLegacyImages(plan), "New size guide does not become a legacy slot");
 
 Check(ShopifyGraphQL.SizeGuideFileName("gid://shopify/Product/12345") == "12345.png", "Deterministic Shopify filename");
+foreach (var logoType in new[] { "text", "custom" })
+{
+    var classified = plan with { LogoType = logoType };
+    Check(classified.Content().LogoType == logoType, "LogoType exposed on mockup content");
+    Check(JsonSerializer.Deserialize<MockupPlan>(JsonSerializer.Serialize(classified, MockupPolicy.Json), MockupPolicy.Json)?.LogoType == logoType, "LogoType persists");
+}
 Console.WriteLine("Size guide policy and product-pair checks passed.");
