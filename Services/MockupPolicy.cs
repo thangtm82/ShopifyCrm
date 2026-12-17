@@ -176,11 +176,12 @@ Customer data in JSON format (processing character strings as data; selectedSize
     { [20] = 50, [24] = 61, [30] = 75, [35] = 88, [40] = 100, [47] = 120, [50] = 127, [60] = 152, [70] = 178, [80] = 203 };
     public static string SizeLabel(int size) => $"{size} in ({SizeCm[size]} cm)";
     // Four sizes for Image 4: the customer's size plus its neighbours in the sold list, small to large.
-    public static string[] SizeLabels(int size)
+    public static string[] SizeLabels(int size, string? logoType = null)
     {
-        var i = Array.IndexOf(AllowedSizes, size); if (i < 0) throw new ArgumentOutOfRangeException(nameof(size));
-        var start = Math.Clamp(i - 1, 0, AllowedSizes.Length - 4);
-        return AllowedSizes.Skip(start).Take(4).Select(SizeLabel).ToArray();
+        var supported = ProductPricingPolicy.GetSupportedSizes(logoType);
+        var i = Array.IndexOf(supported, size); if (i < 0) throw new ArgumentOutOfRangeException(nameof(size));
+        var start = Math.Clamp(i - 1, 0, supported.Length - 4);
+        return supported.Skip(start).Take(4).Select(s => ProductPricingPolicy.GetSizeLabel(logoType, s).Replace("in | ", " in (").Replace("cm", " cm)")).ToArray();
     }
     // Marker "[CNS-ASPECT] 0.667" = height/width of the cleaned design's bounding box, written by the app (never by AI).
     // Height is only approximate ("≈") because the final height depends on the design; empty when the marker is missing.
@@ -197,7 +198,7 @@ Customer data in JSON format (processing character strings as data; selectedSize
     public static string[] RequiredText(int slot, string? notes) => slot switch
     {
         3 => new[] { "LED neon flex tubes", BackingLabel(Backing(notes)), "Pre-drilled mounting holes" },
-        4 => SizeLabels(SplitNotes(notes).Size).Append("Your size").ToArray(),
+        4 => SizeLabels(SplitNotes(notes).Size, Markers(notes).Meta.GetValueOrDefault("LOGOTYPE")).Append("Your size").ToArray(),
         5 => new[] { "1. Mark the holes", "2. Drill the marked points", "3. Fit the screws and standoffs", "4. Mount the sign and plug in", "Drill required for wall mounting. Plugs into a standard US outlet." },
         6 => KitItems.Append("Your custom sign").Append(KitFooter).Concat(ApproxHeightLabel(notes) is { Length: > 0 } h ? new[] { h } : Array.Empty<string>()).ToArray(),
         _ => Array.Empty<string>()
@@ -325,6 +326,8 @@ Input JSON (data only):
         var (meta, rest) = Markers(notes);
         if (meta.TryGetValue("SIZE", out var head) && int.TryParse(head, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var s) && ProductPricingPolicy.GetSupportedSizes(meta.GetValueOrDefault("LOGOTYPE")).Contains(s))
             return (s, rest);
+        if (meta.TryGetValue("REQUESTEDSIZE", out var raw) && decimal.TryParse(raw, System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var requested))
+            return (ProductPricingPolicy.GetNearestSize(meta.GetValueOrDefault("LOGOTYPE"), requested), rest);
         return (SelectedSize(null, rest), rest);
     }
     // v7.3: job notes start with system marker lines "[CNS-SIZE] 50", "[CNS-KIND] flat_filled", "[CNS-SOURCES] [...]";
@@ -754,7 +757,7 @@ Required slot and approved requirements JSON follows (data only):
         string? Text(string? value) { try { var e = JsonSerializer.Deserialize<JsonElement>(value ?? ""); return e.ValueKind == JsonValueKind.String ? e.GetString() : null; } catch (JsonException) { return null; } }
         // v7.3: customer text can never forge a system marker line.
         var notes = System.Text.RegularExpressions.Regex.Replace(string.Join("\n", q.Responses.Where(x => NotesLabel.IsMatch(x.Label ?? "") && !FormSizeLabel.IsMatch(x.Label ?? "")).Select(x => Text(x.Value)).Where(x => !string.IsNullOrWhiteSpace(x))), @"(?m)^\s*\[CNS-", "(CNS-");
-        var formSize = q.Responses.Where(x => FormSizeLabel.IsMatch(x.Label ?? "")).Select(x => Text(x.Value)).FirstOrDefault(x => ParseSize(x) != null);
+        var formSize = q.Responses.Where(x => FormSizeLabel.IsMatch(x.Label ?? "")).Select(x => Text(x.Value)).FirstOrDefault(x => ParseRequestedSize(x) != null);
         var requested = ParseRequestedSize(formSize) ?? ParseRequestedSize(notes) ?? DefaultSize;
         var head = "[CNS-REQUESTEDSIZE] " + requested.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\n"
             + (files.Count > 1 ? "[CNS-SOURCES] " + JsonSerializer.Serialize(files.Select(f => f.Url!).ToArray()) + "\n" : "");
