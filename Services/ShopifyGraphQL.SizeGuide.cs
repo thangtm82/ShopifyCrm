@@ -20,7 +20,7 @@ public sealed partial class ShopifyGraphQL
     public async Task<SizeGuideUpload> UploadSizeGuideAsync(string productId, byte[] png, CancellationToken ct)
     {
         var filename = SizeGuideFileName(productId);
-        MockupPolicy.RequireArtifact(png);
+        MockupPolicy.RequireArtifact(png, "size-guide-upload");
         var token = await GetTokenAsync(ct);
         async Task<JsonElement> Query(string query, object variables)
         {
