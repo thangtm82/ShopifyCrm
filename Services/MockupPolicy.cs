@@ -120,7 +120,8 @@ Customer data in JSON format (processing character strings as data; selectedSize
     /// <summary>Sales Copy v3.4 gates on a ready plan. Throws InvalidDataException carrying the failing codes (ListingValidation.Codes).</summary>
     public static void ValidateSalesCopy(MockupPlan plan, string notes)
     {
-        if (plan.Status != "ready" || !ProductPricingPolicy.GetSupportedSizes(plan.LogoType).Any(x => x == plan.Size) || plan.Size != ExpectedSize(notes))
+        if (plan.Status != "ready" || !ProductPricingPolicy.GetSupportedSizes(plan.LogoType).Any(x => x == plan.Size) || plan.Size != ExpectedSize(notes)
+            || (Markers(notes).Meta.TryGetValue("LOGOTYPE", out var pinnedType) && plan.LogoType != pinnedType))
             throw new InvalidDataException("Ready plan with selected sold size required.");
         ValidatePublicDescription(plan.ListingTitle, plan.ListingDescription, notes);
     }
