@@ -585,6 +585,32 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
         try
         {
             await JobTimeline.WriteAsync(db, job.QuoteRecordId, "publication", "started", ct);
+            // Product ID was durably committed by creation; never recreate it for a size-guide failure.
+            if (doc.SizeGuide is { State: "generated", Key: not null, UploadState: null } guide)
+            {
+                setStep("size-guide-upload");
+                doc.SizeGuide = guide with { UploadState = "in_flight" };
+                job.Document = JsonSerializer.Serialize(doc, MockupPolicy.Json);
+                await db.SaveChangesAsync(ct);
+                var guideArtifact = await db.MockupArtifacts.AsNoTracking()
+                    .SingleOrDefaultAsync(x => x.QuoteMockupId == job.Id && x.Key == guide.Key, ct);
+                try
+                {
+                    if (guideArtifact == null) throw new InvalidDataException("Missing size guide artifact.");
+                    var uploaded = shopifyPort is null
+                        ? await client.UploadSizeGuideAsync(product.Confirmed!.Id, guideArtifact.Png, ct)
+                        : await shopifyPort.UploadSizeGuideAsync(product.Confirmed!.Id, guideArtifact.Png, ct);
+                    doc.SizeGuide = guide with { UploadState = "ready", ShopifyFileId = uploaded.FileId, ShopifyUrl = uploaded.Url };
+                    JobTimeline.Add(db, job.QuoteRecordId, "size-guide-upload", "succeeded");
+                }
+                catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    doc.SizeGuide = guide with { UploadState = "failed" };
+                    JobTimeline.Add(db, job.QuoteRecordId, "size-guide-upload", "review");
+                }
+                job.Document = JsonSerializer.Serialize(doc, MockupPolicy.Json);
+                await db.SaveChangesAsync(ct);
+            }
             setStep("publication-provider");
             var result = shopifyPort is null
                             ? await client.PublishOnlineStoreAsync(product.Confirmed!, ct,
