@@ -177,7 +177,8 @@
                 }
                 @if (document?.SizeGuide is { } sizeGuide)
                 {
-                    <h3 class="h6">Image 3 — local size guide</h3>
+                    <h3 class="h6">Image 3 — size guide</h3>
+                    <p>Shopify Files: @(sizeGuide.UploadState ?? "not uploaded")</p>
                     @if (sizeGuide.State == "generated" && sizeGuide.Key is { } guideKey)
                     {
                         <p><a asp-action="MockupImage" asp-route-id="@Model.Id" asp-route-key="@guideKey">Download Image 3</a> — AI visual verification intentionally skipped; not uploaded to Shopify.</p>
