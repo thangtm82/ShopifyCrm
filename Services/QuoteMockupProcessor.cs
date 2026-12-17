@@ -109,6 +109,7 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                 var plan = MockupPolicy.ParsePlan(JsonSerializer.Serialize(new
                 {
                     status = content.Metadata.Status,
+                    logoType = content.LogoType,
                     title = content.Title,
                     description = content.Description,
                     image1Prompt = content.Image1Prompt,
