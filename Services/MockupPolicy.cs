@@ -12,7 +12,7 @@ public sealed record MockupContent(string Title, string Description, string Imag
 public sealed record MockupPlan(string Status, string Image1Prompt, string Image2Prompt, decimal Size, string Room,
     string RoomReasonVi, string ChangesVi, string ClarificationQuestion, string ListingTitle, string ListingDescription, string Alt1, string Alt2, string Image3Prompt = "", string Alt3 = "", string Image4Prompt = "", string Alt4 = "", string Image5Prompt = "", string Alt5 = "", string Image6Prompt = "", string Alt6 = "")
 {
-    // Planning-only wire image3Prompt; persisted Image3Prompt remains a legacy gallery slot.
+    // Wire image3Prompt for the separate local size guide; persisted Image3Prompt remains a legacy gallery slot.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? SizeGuidePrompt { get; init; }
 }
@@ -32,11 +32,16 @@ public sealed class MockupDocument
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? CopyRewriteResults { get; set; }
     public List<MockupAttempt> Attempts { get; set; } = [];
+    // Local-only output, deliberately outside Attempts and Product.ImageKeys.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SizeGuideImage? SizeGuide { get; set; }
     public ProductCreation? Product { get; set; }
     public ClarificationEmailDelivery? ClarificationEmail { get; set; }
     public ZohoMailDelivery? ZohoMail { get; set; }
     public MockupFailure? Failure { get; set; }
 }
+public sealed record SizeGuideImage(string State, string? Key = null, string? Reason = null);
+
 public sealed record MockupFailure(string Stage, int? Image, string Reason,
     string[]? RuleCodes = null, string[]? InitialRuleCodes = null,
     ListingFinding[]? RuleFindings = null, ListingFinding[]? InitialRuleFindings = null);
@@ -355,6 +360,16 @@ Input JSON (data only):
     {
         if (!HasTwoImagePlan(plan)) throw new InvalidDataException("Two-image plan required; reconcile legacy jobs manually.");
         return ImageCount;
+    }
+
+    public static string SizeGuideGenerationPrompt(MockupPlan plan)
+    {
+        if (!HasTwoImagePlan(plan) || string.IsNullOrWhiteSpace(plan.SizeGuidePrompt))
+            throw new InvalidDataException("A ready size-guide prompt is required.");
+        return plan.SizeGuidePrompt + "\nMANDATORY: Create exactly one 1024x1024 isolated, front-facing illuminated neon sign using the supplied Image 2 as the authoritative design reference. "
+            + "Preserve its full lettering, punctuation, tube paths, icons, colors, proportions and layout; retain only a narrow same-color halo. "
+            + "Remove all room scenery, walls, furniture, reflections and cables. Use a true transparent PNG with alpha (no checkerboard) if supported; otherwise a completely uniform pure black #000000 background. "
+            + "No measurements, annotations, additional text, watermarks or cropping of the sign.";
     }
 
     // Weak per-array cache: hash current bytes on EVERY gate, including publish; mutation forces decode.

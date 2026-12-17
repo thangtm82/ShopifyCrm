@@ -159,7 +159,7 @@
         <section class="card quote-card mb-4" aria-labelledby="mockup-title">
             <h2 id="mockup-title" class="h5 card-header">CNS Neon Mockup — @mockup.State</h2>
             <div class="card-body">
-                <p>Two image artifacts required: unlit size proof (image1, AI visually verified) and lit room scene (image2, generated without AI visual verification). Both require valid PNG artifacts and completed checkpoints. Shopify ACTIVE product creation and Online Store publication follow persisted safety gates. Design proof approval required before production.</p>
+                <p>Two image artifacts required: unlit size proof (image1, AI visually verified) and lit room scene (image2, generated without AI visual verification). Both require valid PNG artifacts and completed checkpoints. Image 3, when planned, is a separate local illuminated size guide; it is not Shopify media. Shopify ACTIVE product creation and Online Store publication follow persisted safety gates. Design proof approval required before production.</p>
                 @if (document != null && (ShopifyCrm.Services.MockupPolicy.HasLegacyImages(document.Plan) || document.Attempts.Any(x => x.Image is not (1 or 2)) || document.Product?.ImageKeys.Length > 2))
                 { <p role="alert">Legacy six-image job: automatic generation and publication blocked. Stored images and checkpoints retained; reconcile manually. Do not reset or retry paid work.</p> }
                 @if (mockup.State.EndsWith("InFlight", StringComparison.Ordinal))
@@ -174,6 +174,18 @@
                     @if (failure.InitialRuleCodes != null) { <span> / Initial rules: @string.Join("; ", failure.InitialRuleCodes)</span> }
                     @if (failure.Slot is { } image) { <span> / Image @image</span> }
                     </p>
+                }
+                @if (document?.SizeGuide is { } sizeGuide)
+                {
+                    <h3 class="h6">Image 3 — local size guide</h3>
+                    @if (sizeGuide.State == "generated" && sizeGuide.Key is { } guideKey)
+                    {
+                        <p><a asp-action="MockupImage" asp-route-id="@Model.Id" asp-route-key="@guideKey">Download Image 3</a> — AI visual verification intentionally skipped; not uploaded to Shopify.</p>
+                    }
+                    else if (sizeGuide.State == "in_flight")
+                    { <p>Generation in progress or uncertain; reconcile manually, no automatic retry.</p> }
+                    else
+                    { <p>Image 3 unavailable (@sizeGuide.State / @sizeGuide.Reason). Existing Shopify image pair is unaffected.</p> }
                 }
                 @if (document?.Product is { } product)
                 {
