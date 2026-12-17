@@ -50,3 +50,12 @@ foreach (var logoType in new[] { "text", "custom" })
     Check(JsonSerializer.Deserialize<MockupPlan>(JsonSerializer.Serialize(classified, MockupPolicy.Json), MockupPolicy.Json)?.LogoType == logoType, "LogoType persists");
 }
 Console.WriteLine("Size guide policy and product-pair checks passed.");
+
+var textVariants = ProductPricingPolicy.GetVariants("text");
+Check(textVariants.Count == 10, "Ten text sizes");
+Check(textVariants["25in | 65cm"] == (167m, "SIZE-25"), "Text size price SKU mapping");
+Check(textVariants["71in | 180cm"].Price == 518m, "Text largest size");
+Check(!textVariants.ContainsKey("24in | 61cm"), "No custom-only sizes in text");
+Check(ProductPricingPolicy.GetVariants("custom")["30in | 75cm"].Price == 379m, "Custom price unchanged");
+Check(textVariants["30in | 75cm"].Price == 180m, "Text price selected");
+Check(ReferenceEquals(ProductPricingPolicy.GetVariants(null), ProductPricingPolicy.CustomSizeVariants), "Legacy fallback");

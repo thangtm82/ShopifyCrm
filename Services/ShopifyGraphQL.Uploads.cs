@@ -35,8 +35,9 @@ public sealed partial class ShopifyGraphQL
 
     public async Task<UploadResult> CreateFromPngAsync(string title, string description, IReadOnlyList<Image> logicalImages,
         CancellationToken ct = default, string? customerEmail = null, Func<JobTimeline.Signal, Task>? progress = null,
-        string? notes = null, string? copyContract = null)
+        string? notes = null, string? copyContract = null, string? logoType = null)
     {
+        _ = ProductPricingPolicy.GetVariants(logoType);
         if (logicalImages == null || logicalImages.Count != MockupPolicy.ImageCount) throw new ArgumentException("Expected two images.");
         ProductMetafields.ValidateEmail(customerEmail);
         var logoName = ProductMetafields.LogoName(title);
@@ -127,7 +128,7 @@ public sealed partial class ShopifyGraphQL
             stage = "productSet";
             await JobTimeline.ReportAsync(progress, stage, "started");
             var created = await SetProductAsync(token, title, description,
-                uploaded, collections, customerEmail!, logoName, ct);
+                uploaded, collections, customerEmail!, logoName, ct, logoType);
             return new(created, uploaded);
         }
         catch (ShopifyFailure e) when (LogFailure(e, e.Stage)) { return Failed(Fail(e.Code, e.Stage, e.Status, e.ProviderCode, e.RequestId)); }

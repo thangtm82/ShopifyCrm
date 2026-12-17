@@ -514,9 +514,9 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
             setStep("shopify-create");
             var result = shopifyPort is null
                             ? await client.CreateFromPngAsync(plan.ListingTitle, plan.ListingDescription, images, ct, customerEmail,
-                                e => JobTimeline.WriteAsync(db, job.QuoteRecordId, e.Stage, e.Outcome, ct, e.Slot, product.CreationAttempts.Count), doc.Notes, doc.CopyContract)
+                                e => JobTimeline.WriteAsync(db, job.QuoteRecordId, e.Stage, e.Outcome, ct, e.Slot, product.CreationAttempts.Count), doc.Notes, doc.CopyContract, plan.LogoType)
                             : await shopifyPort.CreateAsync(plan.ListingTitle, plan.ListingDescription, images, ct, customerEmail,
-                                e => JobTimeline.WriteAsync(db, job.QuoteRecordId, e.Stage, e.Outcome, ct, e.Slot, product.CreationAttempts.Count), doc.Notes, doc.CopyContract);
+                                e => JobTimeline.WriteAsync(db, job.QuoteRecordId, e.Stage, e.Outcome, ct, e.Slot, product.CreationAttempts.Count), doc.Notes, doc.CopyContract, plan.LogoType);
             setStep("record-result");
             if (!result.ProvenPreCreateFailure)
                 JobTimeline.Add(db, job.QuoteRecordId, "productSet", result.Result.IsSuccess ? "succeeded" : "review", attempt: product.CreationAttempts.Count);

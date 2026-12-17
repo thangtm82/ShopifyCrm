@@ -18,20 +18,7 @@ public sealed class ShopifyOptions
 
 public sealed partial class ShopifyGraphQL
 {
-    public static IReadOnlyDictionary<string, (decimal Price, string Sku)> SizeVariants { get; } =
-        new ReadOnlyDictionary<string, (decimal Price, string Sku)>(new Dictionary<string, (decimal Price, string Sku)>(StringComparer.Ordinal)
-        {
-            ["20in | 50cm"] = (249.00m, "SIZE-20"),
-            ["24in | 61cm"] = (319.00m, "SIZE-24"),
-            ["30in | 75cm"] = (379.00m, "SIZE-30"),
-            ["35in | 88cm"] = (476.00m, "SIZE-35"),
-            ["40in | 100cm"] = (580.00m, "SIZE-40"),
-            ["47in | 120cm"] = (729.00m, "SIZE-47"),
-            ["50in | 127cm"] = (779.00m, "SIZE-50"),
-            ["60in | 152cm"] = (1029.00m, "SIZE-60"),
-            ["70in | 178cm"] = (1249.00m, "SIZE-70"),
-            ["80in | 203cm"] = (1846.00m, "SIZE-80")
-        });
+    public static IReadOnlyDictionary<string, (decimal Price, string Sku)> SizeVariants => ProductPricingPolicy.CustomSizeVariants;
 
     public sealed record Product(string Id, string Title, string Handle, string Status)
     {
@@ -95,8 +82,9 @@ public sealed partial class ShopifyGraphQL
 
     private async Task<Result> SetProductAsync(string token, string title, string description, IReadOnlyList<UploadedImage> images,
         CollectionTarget[] collectionTargets, string customerEmail, string logoName,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? logoType = null)
     {
+        var sizeVariants = ProductPricingPolicy.GetVariants(logoType);
         const string stage = "productSet";
         Product? knownProduct = null;
         HttpStatusCode? failedHttpStatus = null;
@@ -116,8 +104,8 @@ public sealed partial class ShopifyGraphQL
                     new { @namespace = "custom", key = "logo_name", type = "single_line_text_field", value = logoName }
                 },
                 files = images.Select(image => new { contentType = "IMAGE", originalSource = image.ResourceUrl, alt = (string?)image.Alt }).Concat(AdditionalProductImages.Select(image => new { contentType = "IMAGE", originalSource = image.Url, alt = (string?)image.Alt })).ToArray(),
-                productOptions = new[] { new { name = "Size", position = 1, values = SizeVariants.Keys.Select(size => new { name = size }).ToArray() } },
-                variants = SizeVariants.Select(size => new
+                productOptions = new[] { new { name = "Size", position = 1, values = sizeVariants.Keys.Select(size => new { name = size }).ToArray() } },
+                variants = sizeVariants.Select(size => new
                 {
                     optionValues = new[] { new { optionName = "Size", name = size.Key } },
                     price = size.Value.Price.ToString("F2", CultureInfo.InvariantCulture),
