@@ -1,0 +1,2 @@
+# Main orchestration
+User approved local-only and checking milestones in current chat. Dispatcher verified running/configured; wake/delivery not proven. Main relays actual milestones after readback. This is scoped new handoff change, not restarting stopped t_5b5bcafd or its migration operations. No changes to old card; preserve history. Single writer. Builder completion is not final. Main decides on explicit Auditor verdict and same snapshot.

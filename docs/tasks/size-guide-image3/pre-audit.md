@@ -1,0 +1,2 @@
+# Main pre-audit
+Read actual Builder handoff, RED/GREEN, before/after hashes, absolute source snapshot and manifests. Verify complete scope and run build/focused checks on snapshot without changing deliverable. Inspect lifecycle of fresh, historical, failed and cancelled jobs, source of image 3, files and product upload boundaries. Route exact snapshot to independent Auditor only after pre-audit; report limitations and task IDs in Vietnamese.

@@ -1,0 +1,2 @@
+# Main pre-audit
+Verify Builder phase handoff and changed scope against baseline SHA-256 archive; verify candidate manifest before independent copy/build + focused production seam run. Inspect real consumer input and no quote/mockup/dedup on negatives. Check migration discovery/model vs provider scope; note historical 42703 separately, no live DB mutation. Only after satisfactory pre-audit route read-only Auditor using exact frozen source.

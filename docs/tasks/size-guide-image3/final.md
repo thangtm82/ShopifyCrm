@@ -1,0 +1,2 @@
+# Main final
+Verify identical immutable snapshot, explicitly positive Auditor verdict, all AC proofs and passing applicable build/tests, no unresolved High/Critical, and scope limits. Confirm local workspace still has accepted file hashes; no Git/PR, no app/live provider/DB, no image 3 upload. Report paths and storage/output behavior, Builder and Auditor status, exact executed checks and limitations in Vietnamese.

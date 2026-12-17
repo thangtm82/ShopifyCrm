@@ -1,0 +1,2 @@
+# Auditor
+Record [AUDITOR_STARTED] and reviewed SHA-256 snapshot; inspect exact source and ACs, rerun Release/focused tests on distinct output/copy, challenge body targeting and crash/retry, unsafe sources, dedupe, exact quote fields, worker enqueue contract. No writes to reviewed source or live providers/configured DB. Record explicit [AUDITOR_PASSED]/[AUDITOR_FAILED]/[AUDITOR_BLOCKED], AC-by-AC check, exact commands/exit codes, issue IDs/severity/evidence and limitations. Never equate EF InMemory with applied PostgreSQL schema.
