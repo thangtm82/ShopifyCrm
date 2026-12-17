@@ -22,7 +22,7 @@ var doc = new MockupDocument
 };
 
 var prompt = MockupPolicy.SizeGuideGenerationPrompt();
-foreach (var requirement in new[] { "Image 2", "1024x1024", "transparent PNG", "#000000", "No measurements" })
+foreach (var requirement in new[] { "Image 2", "1024x1024", "opaque pure black", "#000000", "No transparency", "checkerboard", "No measurements" })
     Check(prompt.Contains(requirement, StringComparison.Ordinal), $"Missing prompt requirement: {requirement}");
 Check(MockupPolicy.ImageCount == 2 && MockupPolicy.PlanImageCount(plan) == 2, "Two Shopify slots");
 Check(QuoteWorkflow.AllImagesReady(doc), "Verified slot 1 and unchecked slot 2 remain sufficient for the gallery");
