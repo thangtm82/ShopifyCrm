@@ -115,7 +115,6 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                     altText1 = content.AltText1,
                     image2Prompt = content.Image2Prompt,
                     altText2 = content.AltText2,
-                    image3Prompt = content.Image3Prompt,
                     size = content.Metadata.Size,
                     room = content.Metadata.Room,
                     roomReasonVi = content.Metadata.RoomReasonVi,
@@ -123,8 +122,6 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                     clarificationQuestion = content.Metadata.ClarificationQuestion
                 }, PlanPayloadJson), doc.Notes, validateDescription: false);
                 // Older provider responses may omit the new wire field. New ready jobs still get Image 3.
-                if (plan.Status == "ready" && string.IsNullOrWhiteSpace(plan.SizeGuidePrompt))
-                    plan = plan with { SizeGuidePrompt = "Isolate the illuminated neon sign from Image 2." };
                 doc.Plan = plan;
                 if (plan.Status == "ready" && !replyRequote)
                 {
@@ -222,7 +219,7 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                         db.MockupArtifacts.Add(new MockupArtifact { QuoteMockupId = job.Id, Key = attempt.Key, Png = bytes });
                         // Generate Image 3 only immediately after a new Image 2, never backfill old completed pairs.
                         // The side asset uses its own checkpoint/key, never the legacy gallery slot 3.
-                        if (image == 2 && !string.IsNullOrWhiteSpace(plan.SizeGuidePrompt) && doc.SizeGuide == null)
+                        if (image == 2 && doc.SizeGuide == null)
                             await GenerateSizeGuideAsync(job, doc, plan, attempt, ct, setStep);
                         // No files under wwwroot or customer filenames.
                         job.State = image == 1 ? "VerifyPending" : "Ready"; // Slots 2 and 3 have no visual AI check.
@@ -642,7 +639,7 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
         if (!MockupPolicy.ArtifactsReady(doc, artifacts))
             throw new InvalidDataException("Both valid gallery artifacts are required before generating the size guide.");
         var reference = artifacts.Single(x => x.Key == image2.Key).Png;
-        var prompt = MockupPolicy.SizeGuideGenerationPrompt(plan);
+        var prompt = MockupPolicy.SizeGuideGenerationPrompt();
 
         byte[]? png = null;
         try
