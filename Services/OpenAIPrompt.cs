@@ -29,6 +29,9 @@ namespace ShopifyCrm.Services
         public Task<string> RewriteDescriptionAsync(string prompt, string imageUrl, CancellationToken ct)
             => GetChatContentAsync(prompt, imageUrl, ct);
 
+        public Task<string> ClassifyLogoAsync(string prompt, string imageUrl, CancellationToken ct)
+            => GetChatContentAsync(prompt, imageUrl, ct);
+
         private async Task<string> GetChatContentAsync(string prompt, string imageUrl, CancellationToken cancellationToken)
         {
             ValidateInput(prompt, imageUrl);

@@ -59,3 +59,13 @@ Check(!textVariants.ContainsKey("24in | 61cm"), "No custom-only sizes in text");
 Check(ProductPricingPolicy.GetVariants("custom")["30in | 75cm"].Price == 379m, "Custom price unchanged");
 Check(textVariants["30in | 75cm"].Price == 180m, "Text price selected");
 Check(ReferenceEquals(ProductPricingPolicy.GetVariants(null), ProductPricingPolicy.CustomSizeVariants), "Legacy fallback");
+
+foreach (var size in new[] { 25, 45, 55, 71 })
+{
+    var notes = MockupPolicy.WithClassifiedSize($"[CNS-REQUESTEDSIZE] {size}\nCustomer notes", "text");
+    Check(MockupPolicy.ExpectedSize(notes) == size, "Text size pinned without custom rounding");
+    Check(ProductPricingPolicy.GetSupportedSizes("text").Contains(size), "Text size supported");
+}
+Check(MockupPolicy.ParseRequestedSize("25 in") == 25m, "Raw requested size preserved");
+Check(MockupPolicy.ExpectedSize(MockupPolicy.WithClassifiedSize("[CNS-REQUESTEDSIZE] 45\n", "custom")) == 47, "Custom nearest size");
+Check(ProductPricingPolicy.GetSizeLabel("text", 50) == "50in | 125cm", "Text centimeter label");
