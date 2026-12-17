@@ -393,7 +393,7 @@ Input JSON (data only):
     {
         return "Create exactly one 1024x1024 isolated, front-facing illuminated neon sign using the supplied Image 2 as the authoritative design reference. "
             + "Preserve its full lettering, punctuation, tube paths, icons, colors, proportions and layout; retain only a narrow same-color halo. "
-            + "Remove all room scenery, walls, furniture, reflections and cables. Use a true transparent PNG with alpha (no checkerboard) if supported; otherwise a completely uniform pure black #000000 background. "
+            + "Remove all room scenery, walls, furniture, acrylic backing, mounting hardware, reflections, shadows and cables. Replace the entire background with completely uniform, opaque pure black (#000000, RGB 0,0,0), including all gaps between and inside letters and icons, except for the narrow same-color glow immediately around the neon tubes. No transparency, alpha cutouts, checkerboard, gradients, textures or ambient light. "
             + "No measurements, annotations, additional text, watermarks or cropping of the sign.";
     }
 
