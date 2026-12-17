@@ -40,7 +40,12 @@ public sealed class MockupDocument
     public ZohoMailDelivery? ZohoMail { get; set; }
     public MockupFailure? Failure { get; set; }
 }
-public sealed record SizeGuideImage(string State, string? Key = null, string? Reason = null);
+public sealed record SizeGuideImage(string State, string? Key = null, string? Reason = null)
+{
+    public string? UploadState { get; init; }
+    public string? ShopifyFileId { get; init; }
+    public string? ShopifyUrl { get; init; }
+}
 
 public sealed record MockupFailure(string Stage, int? Image, string Reason,
     string[]? RuleCodes = null, string[]? InitialRuleCodes = null,
