@@ -9,6 +9,9 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
      IQuoteProcessorRuntime? runtime = null, IQuoteSourcePort? sourcePort = null, IQuoteAiPort? aiPort = null, IQuoteImagePort? imagePort = null,
      IQuoteShopifyPort? shopifyPort = null)
 {
+    // An omitted legacy wire prompt must stay omitted when the typed result is reparsed.
+    private static readonly JsonSerializerOptions PlanPayloadJson = new() { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull };
+
     public async Task<string> RunManualAsync(long quoteId, CancellationToken ct)
     {
         if (quoteId <= 0) throw new ArgumentOutOfRangeException(nameof(quoteId));
@@ -110,12 +113,13 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                     altText1 = content.AltText1,
                     image2Prompt = content.Image2Prompt,
                     altText2 = content.AltText2,
+                    image3Prompt = content.Image3Prompt,
                     size = content.Metadata.Size,
                     room = content.Metadata.Room,
                     roomReasonVi = content.Metadata.RoomReasonVi,
                     changesVi = content.Metadata.ChangesVi,
                     clarificationQuestion = content.Metadata.ClarificationQuestion
-                }), doc.Notes, validateDescription: false);
+                }, PlanPayloadJson), doc.Notes, validateDescription: false);
                 doc.Plan = plan;
                 if (plan.Status == "ready" && !replyRequote)
                 {
