@@ -1,0 +1,17 @@
+@model ShopifyCrm.Models.ZohoMailTestInput
+@{ ViewData["Title"] = "Zoho Mail test send"; }
+<h1>Zoho Mail — Test Send</h1>
+<div class="alert alert-warning">Test send only. Confirm recipient before sending. This action does not update quote or product state.</div>
+@if (ViewBag.Result is string result) { <div class="alert alert-info">@result</div> }
+<form asp-action="TestSend" method="post">
+    <div asp-validation-summary="ModelOnly" class="text-danger"></div>
+    <label asp-for="RecipientEmail"></label><input asp-for="RecipientEmail" class="form-control" /><span asp-validation-for="RecipientEmail" class="text-danger"></span>
+    <label asp-for="ProductName"></label><input asp-for="ProductName" class="form-control" /><span asp-validation-for="ProductName" class="text-danger"></span>
+    <label asp-for="ProductUrl"></label><input asp-for="ProductUrl" class="form-control" /><span asp-validation-for="ProductUrl" class="text-danger"></span>
+    <label asp-for="ProductImageUrl"></label><input asp-for="ProductImageUrl" class="form-control" /><span asp-validation-for="ProductImageUrl" class="text-danger"></span>
+    <label asp-for="SubjectTemplate"></label><input asp-for="SubjectTemplate" class="form-control" /><span asp-validation-for="SubjectTemplate" class="text-danger"></span>
+    <label asp-for="BodyTemplate"></label><textarea asp-for="BodyTemplate" rows="12" class="form-control"></textarea><span asp-validation-for="BodyTemplate" class="text-danger"></span>
+    <div class="form-check my-3"><input type="checkbox" name="ConfirmTestSend" value="true" class="form-check-input" id="ConfirmTestSend" /><label for="ConfirmTestSend" class="form-check-label">I confirm this is an intentional test send.</label><span asp-validation-for="ConfirmTestSend" class="text-danger"></span></div>
+    <button class="btn btn-warning" type="submit">Test Send</button>
+</form>
+@section Scripts { <partial name="_ValidationScriptsPartial" /> }

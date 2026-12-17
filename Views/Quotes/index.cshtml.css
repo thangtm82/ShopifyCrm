@@ -1,0 +1,17 @@
+.quote-list { table-layout: fixed; min-width: 1580px; --bs-table-striped-bg: #f7f8fa; }
+.quote-list th { font-weight: 700; }
+.quote-list td { overflow-wrap: anywhere; }
+.quote-date { width: 175px; }
+.quote-customer { width: 125px; }
+.quote-email { width: 190px; }
+.quote-description { width: auto; }
+.quote-size { width: 115px; }
+.quote-budget { width: 85px; }
+.quote-image { width: 150px; }
+.quote-status { width: 185px; }
+.quote-action { width: 165px; }
+.quote-attachments { display: flex; flex-wrap: wrap; gap: .75rem; }
+.quote-attachment { width: 125px; margin: 0; }
+.quote-thumbnail { width: 125px; height: 125px; object-fit: contain; background: white; border: 1px solid #dee2e6; }
+.quote-thumbnail[hidden] { display: none; }
+.quote-attachment figcaption { margin-top: .25rem; font-size: .875rem; }

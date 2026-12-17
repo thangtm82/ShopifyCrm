@@ -1,0 +1,304 @@
+﻿@using System.Text.Json
+@model ShopifyCrm.Models.QuoteRecord
+@functions {
+    // List formatter deliberately truncates previews; Details must retain full stored values.
+    private static string ResponseText(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "—";
+        try
+        {
+            using var json = JsonDocument.Parse(value);
+            var text = JsonText(json.RootElement);
+            return string.IsNullOrWhiteSpace(text) ? "—" : text;
+        }
+        catch (JsonException) { return value; }
+    }
+    private static string JsonText(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Null or JsonValueKind.Undefined => "",
+        JsonValueKind.String => value.GetString() ?? "",
+        JsonValueKind.Array => string.Join("; ", value.EnumerateArray().Select(JsonText).Where(x => !string.IsNullOrWhiteSpace(x))),
+        JsonValueKind.Object => string.Join("; ", value.EnumerateObject().Select(x => new { x.Name, Text = JsonText(x.Value) })
+            .Where(x => !string.IsNullOrWhiteSpace(x.Text)).Select(x => x.Name + ": " + x.Text)),
+        _ => value.GetRawText()
+    };
+    private static string FieldLabel(QuoteResponseRecord response)
+        => !string.IsNullOrWhiteSpace(response.Label) ? response.Label : !string.IsNullOrWhiteSpace(response.FieldId) ? response.FieldId : "Field";
+    private string FileLabel(QuoteFileRecord file)
+    {
+        var response = string.IsNullOrWhiteSpace(file.FieldId) ? null : Model.Responses.OrderBy(x => x.Position).ThenBy(x => x.Id)
+            .FirstOrDefault(x => string.Equals(x.FieldId, file.FieldId, StringComparison.Ordinal));
+        return response != null ? FieldLabel(response) : !string.IsNullOrWhiteSpace(file.FieldId) ? file.FieldId : "Attachment";
+    }
+    private static string? FileUrl(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Any(char.IsControl) || value.Contains('\\') || value != value.Trim()) return null;
+        if (!value.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || value[8..].Split('/', '?', '#')[0].Contains('@')) return null;
+        return Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps
+            && !string.IsNullOrEmpty(uri.Host) && string.IsNullOrEmpty(uri.UserInfo) ? uri.AbsoluteUri : null;
+    }
+}
+@{ ViewData["Title"] = "Báo giá " + Model.ExternalId; }
+<div class="quote-details">
+    <a asp-action="Index" asp-route-page="@ViewBag.Page" asp-route-status="@ViewBag.FilterStatus">Quay lại danh sách</a>
+    <div class="d-flex flex-wrap align-items-center gap-3 my-3">
+        <h1 class="h3 mb-0">Báo giá @Model.ExternalId</h1>
+        <span class="badge rounded-pill bg-light text-dark border">@Html.DisplayFor(m => m.Status)</span>
+    </div>
+
+    <section class="card quote-card mb-4" aria-label="Tệp đính kèm">
+        <div class="table-responsive">
+            <table class="table mb-0 quote-files">
+                <thead><tr><th scope="col">File</th><th scope="col">Original filename</th><th scope="col">AI processing</th></tr></thead>
+                <tbody>
+                @if (Model.Files.Count == 0)
+                {
+                    <tr><td colspan="3" class="text-muted">Không có tệp đính kèm.</td></tr>
+                }
+                @foreach (var file in Model.Files.OrderBy(x => x.Position).ThenBy(x => x.Id))
+                {
+                    var url = FileUrl(file.Url);
+                    <tr>
+                        <td><div class="d-flex align-items-start gap-3">
+                            <svg class="quote-file-icon text-secondary flex-shrink-0" width="28" height="32" viewBox="0 0 24 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 1h10l6 6v20H4z"/><path d="M14 1v7h6M8 14h8M8 19h8"/></svg>
+                            <div><div class="fw-semibold mb-2">@FileLabel(file)</div>
+                            @if (url != null)
+                            {
+                                <a href="@url" target="_blank" rel="noreferrer noopener" class="btn btn-outline-secondary btn-sm">Download file<span class="visually-hidden"> (mở trong tab mới)</span></a>
+                            }
+                            else
+                            {
+                                <span class="text-muted small">Không có liên kết HTTPS hợp lệ.</span>
+                            }
+                            </div>
+                        </div></td>
+                        <td data-label="Original filename">@(string.IsNullOrWhiteSpace(file.OriginalFilename) ? "—" : file.OriginalFilename)</td>
+                        <td data-label="AI processing" class="text-muted">Not available</td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="card quote-card mb-4" aria-labelledby="timeline-title">
+        <h2 id="timeline-title" class="h5 card-header">Job lifecycle — nhật ký đã lưu</h2>
+        <div class="card-body">
+            <p class="text-muted">Thời gian UTC. started chỉ xác nhận đã lưu ý định gọi; không chứng minh nhà cung cấp đã nhận. Thiếu outcome: đang chạy hoặc chưa rõ, cần đối chiếu; không tự gửi lại. CreatingMockup/enqueue không chứng minh đã gọi AI. Không suy diễn thời lượng.</p>
+            @if (!Model.History.Any(x => ShopifyCrm.Services.JobTimeline.Read(x)?.Stage == "import"))
+            { <p>Không có nhật ký chi tiết từ lần nhập đầu tiên; dữ liệu lịch sử có thể thiếu. Không dựng lại hoạt động hoặc thời gian từ trạng thái hiện tại.</p> }
+            @foreach (var failureRow in Model.History.Where(x => x.Actor != ShopifyCrm.Services.JobTimeline.Actor && x.NewStatus is QuoteStatus.MockupFailed or QuoteStatus.ProductFailed).OrderBy(x => x.ChangedAt).ThenBy(x => x.Id))
+            {
+                <p class="saved-status-failure" role="alert"><time datetime="@failureRow.ChangedAt.ToString("O")">@failureRow.ChangedAt.ToString("u")</time>
+                    @Html.DisplayFor(_ => failureRow.NewStatus). Xem lịch sử trạng thái bên dưới để đọc ghi chú đã lưu.
+                    Không suy diễn nguyên nhân cũ nếu thiếu mã lỗi chi tiết.
+                    <a href="#history-title">Lịch sử trạng thái</a>
+                </p>
+            }
+            <ol class="list-group list-group-flush">
+            @foreach (var row in Model.History.OrderBy(x => x.ChangedAt).ThenBy(x => x.Id))
+            {
+                var entry = ShopifyCrm.Services.JobTimeline.Read(row);
+                @if (entry != null)
+                {
+                    <li class="list-group-item px-0 text-break">
+                        <time datetime="@row.ChangedAt.ToString("O")">@row.ChangedAt.ToString("yyyy-MM-dd HH:mm:ss.fff") UTC</time>
+                        <strong>@entry.Stage</strong> — @entry.Outcome
+                        @if (entry.Slot is { } slot) { <span> · Slot @slot</span> }
+                        @if (entry.Attempt is { } number) { <span> · Attempt @number</span> }
+                        @if (entry.Score is { } score) { <span> · Score @score/100</span> }
+                        @if (entry.Code != null) { <span> · Code: @entry.Code</span> }
+                        @if (entry.HttpStatus is { } http) { <span> · HTTP @http</span> }
+                        @if (entry.JobId is { } jobId) { <span> · Quote @Model.Id · Job @jobId</span> }
+                        @if (entry.Step != null) { <span> · Step: @entry.Step</span> }
+                        @if (entry.Field != null) { <span> · Field: @entry.Field</span> }
+                        @if (entry.RuleCodes != null)
+                        { <span> · Final rules: @string.Join("; ", entry.RuleCodes.Select(c => c + " (" + ShopifyCrm.Services.ListingValidation.Meaning(c) + ")"))</span> }
+                        @if (entry.InitialRuleCodes != null) { <span> · Initial rules: @string.Join("; ", entry.InitialRuleCodes)</span> }
+                        @if (entry.Rule != null) { <span> · Rule: @entry.Rule</span> }
+                        @if (entry.MatchedTerm != null) { <span> · Matched forbidden phrase: @entry.MatchedTerm</span> }
+                        @if (entry.Line is { } line) { <span> · JSON line (0-based): @line</span> }
+                        @if (entry.BytePosition is { } position) { <span> · Byte (0-based): @position</span> }
+                    </li>
+                }
+            }
+            </ol>
+            @if (!Model.History.Any(x => ShopifyCrm.Services.JobTimeline.Read(x) != null))
+            { <p>Chưa có sự kiện lifecycle chi tiết được lưu.</p> }
+        </div>
+    </section>
+
+    @{ var telemetryReadback = ViewBag.ProductionFlowTelemetry as ShopifyCrm.Services.ProductionFlowTelemetryReadback ?? ShopifyCrm.Services.ProductionFlowTelemetryReadback.Loading(); var telemetry = telemetryReadback.Rows; }
+    <section class="card quote-card mb-4" aria-labelledby="production-flow-telemetry-title">
+        <h2 id="production-flow-telemetry-title" class="h5 card-header">Production flow telemetry</h2>
+        <div class="card-body">
+            <p class="text-muted">Sanitized persisted events for this quote only. Provider-confirmed Sent appears only in saved delivery state; worker completion never proves delivery.</p>
+            <form method="get" asp-action="Details" asp-route-id="@Model.Id" class="row g-2 mb-3">
+                <div class="col-sm-5"><label class="form-label" for="telemetryStage">Stage</label><input id="telemetryStage" name="telemetryStage" value="@ViewBag.TelemetryStage" class="form-control" maxlength="32" /></div>
+                <div class="col-sm-5"><label class="form-label" for="telemetryOutcome">Outcome</label><input id="telemetryOutcome" name="telemetryOutcome" value="@ViewBag.TelemetryOutcome" class="form-control" maxlength="16" /></div>
+                <div class="col-sm-2 d-flex align-items-end"><button class="btn btn-outline-secondary" type="submit">Filter</button></div>
+            </form>
+            @if (telemetryReadback.State == ShopifyCrm.Services.ProductionFlowTelemetryReadState.Loading) { <p class="text-muted" role="status">Loading telemetry…</p> }
+            else if (telemetryReadback.State == ShopifyCrm.Services.ProductionFlowTelemetryReadState.Error) { <p class="text-warning" role="alert">Telemetry unavailable (@telemetryReadback.ErrorCategory).</p> }
+            else if (telemetryReadback.State == ShopifyCrm.Services.ProductionFlowTelemetryReadState.Empty) { <p class="text-muted">No matching persisted telemetry events.</p> }
+            else
+            {
+                <div class="table-responsive"><table class="table mb-0"><thead><tr><th>Stage</th><th>Outcome</th><th>Timestamp</th><th>Correlation</th><th>Category</th><th>State</th><th>Count</th></tr></thead><tbody>
+                @foreach (var row in telemetry) { <tr><td>@row.Marker</td><td>@row.Outcome</td><td><time datetime="@row.Timestamp.ToString("O")">@row.Timestamp.ToString("u") UTC</time></td><td>@row.CorrelationId</td><td>@row.Category</td><td>@row.State</td><td>@row.Count</td></tr> }
+                </tbody></table></div>
+            }
+        </div>
+    </section>
+
+    @if (Model.Mockup is { } mockup)
+    {
+        ShopifyCrm.Services.MockupDocument? document = null;
+        try { document = JsonSerializer.Deserialize<ShopifyCrm.Services.MockupDocument>(mockup.Document, ShopifyCrm.Services.MockupPolicy.Json); }
+        catch (JsonException) { } // Retain timeline/status history when saved job JSON is invalid.
+        var savedFailure = ShopifyCrm.Services.JobTimeline.ReadFailure(mockup.Document);
+        <section class="card quote-card mb-4" aria-labelledby="mockup-title">
+            <h2 id="mockup-title" class="h5 card-header">CNS Neon Mockup — @mockup.State</h2>
+            <div class="card-body">
+                <p>Two image artifacts required: unlit size proof (image1, AI visually verified) and lit room scene (image2, generated without AI visual verification). Both require valid PNG artifacts and completed checkpoints. Shopify ACTIVE product creation and Online Store publication follow persisted safety gates. Design proof approval required before production.</p>
+                @if (document != null && (ShopifyCrm.Services.MockupPolicy.HasLegacyImages(document.Plan) || document.Attempts.Any(x => x.Image is not (1 or 2)) || document.Product?.ImageKeys.Length > 2))
+                { <p role="alert">Legacy six-image job: automatic generation and publication blocked. Stored images and checkpoints retained; reconcile manually. Do not reset or retry paid work.</p> }
+                @if (mockup.State.EndsWith("InFlight", StringComparison.Ordinal))
+                { <p>Đang xử lý hoặc kết quả chưa xác định. Không tự gọi lại để tránh tính phí lặp. Cần đối chiếu nhà cung cấp nếu tác vụ bị gián đoạn.</p> }
+                @if (document == null)
+                { <p role="alert">Không đọc được tài liệu công việc đã lưu. Xem lịch sử; cần đối soát thủ công, không tự gửi lại.</p> }
+                @if (savedFailure is { } failure)
+                {
+                    <p class="saved-job-failure" role="alert">Đã lưu: @failure.Stage / @failure.Outcome / Code: @failure.Code
+                    @if (failure.RuleCodes != null)
+                    { <span> / Final rules: @string.Join("; ", failure.RuleCodes.Select(c => c + " (" + ShopifyCrm.Services.ListingValidation.Meaning(c) + ")"))</span> }
+                    @if (failure.InitialRuleCodes != null) { <span> / Initial rules: @string.Join("; ", failure.InitialRuleCodes)</span> }
+                    @if (failure.Slot is { } image) { <span> / Image @image</span> }
+                    </p>
+                }
+                @if (document?.Product is { } product)
+                {
+                    <p>Shopify lifecycle: @product.State. @((mockup.State is "ProductCreating" or "ProductPublishInFlight") ? "Kết quả chưa xác định; đối chiếu thủ công, không gửi lại." : "")</p>
+                    @if (product.Confirmed is { } confirmed)
+                    { <dl><dt>Product ID</dt><dd>@confirmed.Id</dd><dt>Handle</dt><dd>@confirmed.Handle</dd><dt>Status</dt><dd>@confirmed.Status</dd></dl> }
+                    <p>Membership cả hai collection đã xác nhận: @product.CollectionsConfirmed. Lỗi collection hoặc membership cần đối chiếu thủ công; không tạo lại product. All Products hoặc All Products (ChatGPT-AI Product Description) phải là collection thật, không tự thay bằng /collections/all.</p>
+                    @if (product.Confirmed?.Collections is { } collections)
+                    { @foreach (var collection in collections.Where(x => x != null)) { <p>@collection.Title — @collection.Id — @(collection.Smart ? "smart (tự động)" : "manual")</p> } }
+                    @if (product.Publication is { } publication)
+                    { <dl><dt>Publication ID</dt><dd>@publication.Id</dd><dt>Channel</dt><dd>@publication.Name</dd><dt>Published (confirmed)</dt><dd>@publication.Published</dd></dl> }
+                    @foreach (var error in (product.Errors ?? []).Where(x => x != null))
+                    {
+                        var safe = ShopifyCrm.Services.JobTimeline.Safe(new(error.Stage, "review", Code: error.Code, HttpStatus: error.HttpStatus is { } http ? (int)http : null));
+                        <p>@safe.Stage: @safe.Code @safe.HttpStatus</p>
+                    }
+                }
+                @if (mockup.State == "Completed" && document?.Product == null)
+                {
+                    @if (ShopifyCrm.Services.MockupPolicy.CanContinueProduct(mockup))
+                    { <p>Mockup lịch sử đủ điều kiện checkpoint: dùng nút xử lý để tiếp tục chỉ bước product; hệ thống kiểm tra lại cả hai PNG, không tạo lại ảnh.</p> }
+                    else
+                    { <p role="alert">Mockup lịch sử chưa đủ điều kiện tiếp tục product. Cần đối soát checkpoint và ảnh thủ công; không reset hoặc tạo lại tác vụ đã tính phí.</p> }
+                }
+                @if (document?.Plan is { } plan)
+                {
+                    var content = ShopifyCrm.Services.MockupPolicy.Content(plan);
+                    <p>Kích thước: @plan.Size in (cạnh dài nhất). Thay đổi: @plan.ChangesVi. Phòng: @plan.Room — @plan.RoomReasonVi</p>
+                    @if (plan.Status == "clarification") { <p><strong>@plan.ClarificationQuestion</strong></p> }
+                    <h3 class="h6">English listing draft</h3>
+                    <p>@content.Title</p><p>@content.Description</p>
+                    @for (var slot = 1; slot <= (ShopifyCrm.Services.MockupPolicy.HasLegacyImages(plan) ? 6 : ShopifyCrm.Services.MockupPolicy.ImageCount); slot++)
+                    {
+                        <p>Alt @slot: @ShopifyCrm.Services.MockupPolicy.Alt(content.Metadata, slot)</p>
+                    }
+                }
+                @if (document != null)
+                {
+                    @foreach (var group in (document.Attempts ?? []).Where(x => x != null).GroupBy(x => x.Image).OrderBy(x => x.Key))
+                    {
+                        var best = group.OrderByDescending(x => x.Check?.Passed == true).ThenByDescending(x => x.Check?.Score ?? -1).First();
+                        <h3 class="h6">Image @group.Key</h3>
+                        @foreach (var attempt in group)
+                        {
+                            <p><a asp-action="MockupImage" asp-route-id="@Model.Id" asp-route-key="@attempt.Key">Download attempt @(group.ToList().IndexOf(attempt) + 1)</a>
+                            - @(attempt.Check == null ? (attempt.Image == 2 && ShopifyCrm.Services.MockupPolicy.Usable(attempt) ? "Generated checkpoint; AI visual verification intentionally skipped (artifact checked before publication)" : "NeedsReview: incomplete checkpoint or required visual check") : attempt.Check.Passed ? "Visual check passed (AI)" : "NeedsReview: visual check failed")
+                            @(attempt == best ? " — best available" : "")</p>
+                            @if (attempt.Check is { } check)
+                            {
+                                <p>Verification · Slot @group.Key · Attempt @(group.ToList().IndexOf(attempt) + 1) · Score: @(check.Score is >= 0 and <= 100 ? check.Score.ToString() : "unavailable")</p>
+                                <ul class="verification-diagnostics">
+                                @foreach (var reason in ShopifyCrm.Services.VerificationDiagnostics.Reasons(check))
+                                {
+                                    <li>@reason</li>
+                                }
+                                </ul>
+                            }
+                        }
+                    }
+                }
+            </div>
+        </section>
+    }
+    <div class="row g-4 align-items-start">
+        <section class="col-lg-8" aria-labelledby="responses-title">
+            <div class="card quote-card">
+                <h2 id="responses-title" class="h5 card-header">Responses</h2>
+                <table class="table mb-0 quote-fields">
+                    <thead><tr><th scope="col">Field</th><th scope="col">Value</th></tr></thead>
+                    <tbody>
+                    @if (Model.Responses.Count == 0)
+                    {
+                        <tr><td colspan="2" class="text-muted">Không có phản hồi.</td></tr>
+                    }
+                    @foreach (var response in Model.Responses.OrderBy(x => x.Position).ThenBy(x => x.Id))
+                    {
+                        <tr><th scope="row">@FieldLabel(response)</th><td class="quote-response-value">@ResponseText(response.Value)</td></tr>
+                    }
+                    </tbody>
+                </table>
+            </div>
+        </section>
+        <section class="col-lg-4" aria-labelledby="summary-title">
+            <div class="card quote-card">
+                <h2 id="summary-title" class="h5 card-header">Summary</h2>
+                <table class="table mb-0 quote-fields">
+                    <thead><tr><th scope="col">Field</th><th scope="col">Value</th></tr></thead>
+                    <tbody>
+                        <tr><th scope="row">Form</th><td>Form #@Model.FormId</td></tr>
+                        <tr><th scope="row">Customiser</th><td>Customiser #@Model.CustomiserId</td></tr>
+                        <tr><th scope="row">Submitted</th><td>@Model.CreatedAt.ToString("u") <span class="text-muted">UTC</span></td></tr>
+                        <tr><th scope="row">Suggested price</th><td>—</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </div>
+
+    <section class="mt-4" aria-labelledby="status-title">
+        <h2 id="status-title" class="h4">Trạng thái nội bộ</h2>
+        <p class="text-muted">Lưu trạng thái không tạo product hoặc gửi email.</p>
+        <form asp-action="ChangeStatus" asp-route-id="@Model.Id" asp-route-page="@ViewBag.Page" asp-route-filterStatus="@ViewBag.FilterStatus" method="post">
+            <label for="status" class="form-label">Trạng thái</label><select id="status" asp-for="Status" asp-items="Html.GetEnumSelectList<QuoteStatus>()" class="form-select"></select>
+            <label for="notes" class="form-label mt-2">Ghi chú (tối đa 2000 ký tự)</label><textarea id="notes" name="Notes" maxlength="2000" class="form-control"></textarea>
+            <button type="submit" class="btn btn-primary mt-2">Lưu trạng thái</button>
+        </form>
+    </section>
+    <section class="mt-4" aria-labelledby="history-title">
+        <h2 id="history-title" class="h4">Lịch sử trạng thái</h2>
+        @if (Model.History.Count == 0) { <p>Chưa có thay đổi trạng thái nội bộ.</p> }
+        @foreach (var h in Model.History.Where(x => x.Actor != ShopifyCrm.Services.JobTimeline.Actor).OrderByDescending(x => x.ChangedAt).ThenByDescending(x => x.Id))
+        {
+            <p>@h.ChangedAt.ToString("u") / @Html.DisplayFor(_ => h.OldStatus) / @Html.DisplayFor(_ => h.NewStatus) / @h.Actor / @h.Notes</p>
+        }
+    </section>
+    <details class="mt-4">
+        <summary>Thông tin kỹ thuật</summary>
+        <dl class="row mt-3">
+            <dt class="col-sm-4">Object / Loại</dt><dd class="col-sm-8">@Model.Object / @Model.Type</dd>
+            <dt class="col-sm-4">Submission / Customiser / Form</dt><dd class="col-sm-8">@Model.SubmissionNumber / @Model.CustomiserId / @Model.FormId</dd>
+            <dt class="col-sm-4">Đồng bộ lần đầu / gần nhất (UTC)</dt><dd class="col-sm-8">@Model.FirstSyncedAt.ToString("u") / @Model.LastSyncedAt.ToString("u")</dd>
+        </dl>
+        <details><summary>Thiết kế</summary><pre class="text-wrap text-break">@Model.Design</pre></details>
+        <details><summary>Ad click IDs</summary><pre class="text-wrap text-break">@Model.AdClickIds</pre></details>
+        <details><summary>UTM</summary><pre class="text-wrap text-break">@Model.UtmParams</pre></details>
+        <details><summary>Dữ liệu gốc (JSON)</summary><pre class="text-wrap text-break">@Model.RawPayload</pre></details>
+    </details>
+</div>

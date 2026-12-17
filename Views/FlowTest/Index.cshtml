@@ -1,0 +1,76 @@
+@model ShopifyCrm.Controllers.FlowTestInput
+@{
+    ViewData["Title"] = "Local flow test";
+}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <div>
+        <h1 class="mb-1">Local flow test</h1>
+        <p class="text-warning mb-0">Loopback only. Uses production services. Actions may mutate local DB or send mail through existing gates.</p>
+    </div>
+    <a asp-action="Status" class="btn btn-outline-secondary">Status</a>
+</div>
+<div class="card mb-4">
+    <div class="card-header">Target flow</div>
+    <div class="card-body">
+        <ol class="list-group list-group-numbered">
+        @foreach (var step in Model.Steps) {
+            <li class="list-group-item" data-testid="flow-step"><strong>@step.Name</strong> <span class="badge text-bg-secondary">@step.Status</span>
+                @if (step.EntityId is not null) { <span class="text-muted">ID: @step.EntityId</span> }
+                @if (step.Output is not null) { <div class="small mt-1"><strong>Output:</strong> @step.Output</div> }
+                @if (step.Error is not null) { <div class="small text-danger mt-1"><strong>Error:</strong> @step.Error</div> }
+                <div class="small text-muted mt-1"><strong>Before:</strong> @(step.BeforeState ?? "Unavailable") <strong>After:</strong> @(step.AfterState ?? "Unavailable") <strong>Error category:</strong> @(step.ErrorCategory ?? "None")</div>
+            </li>
+        }
+        </ol>
+    </div>
+</div>
+@if (Model.SelectedMessageId is not null || Model.SelectedRevisionId is not null || Model.SelectedDeliveryId is not null) { <div class="alert alert-secondary" data-testid="selected-ids">Selected message=@(Model.SelectedMessageId?.ToString() ?? "-") revision=@(Model.SelectedRevisionId?.ToString() ?? "-") delivery=@(Model.SelectedDeliveryId?.ToString() ?? "-")</div> }
+<div class="card mb-4">
+    <div class="card-header">Persisted conversation state</div>
+    <div class="card-body">
+        @if (Model.RecentMessages.Count == 0) { <p class="text-muted mb-0">No persisted messages.</p> }
+        else { <div class="table-responsive"><table class="table table-sm"><thead><tr><th>Message</th><th>Thread</th><th>Inbound</th><th>State</th><th>Intent</th><th>Confidence</th><th>Review</th><th>Conversation</th></tr></thead><tbody>
+        @foreach (var message in Model.RecentMessages) { <tr><td>@message.Id</td><td>@message.Conversation.ThreadId</td><td>@message.IsInbound</td><td>@message.State</td><td>@(message.Analysis?.Intent ?? "not analyzed")</td><td>@(message.Analysis?.Confidence.ToString() ?? "-")</td><td>@(message.Analysis?.NeedsHumanReview.ToString() ?? "-")</td><td>@message.ConversationId</td></tr> }
+        </tbody></table></div> }
+        <p class="mb-0"><strong>Reminder timeline:</strong> @(Model.Reminders.Count == 0 ? "No persisted reminders." : string.Join("; ", Model.Reminders.Select(x => $"Stage {x.Stage} — timing unavailable ({x.State})")))</p>
+    </div>
+</div>
+<div class="card mb-4">
+    <div class="card-header">Send test mail</div>
+    <div class="card-body">
+        <p class="small text-muted">Configured test email allowlist required. Enter exact configured test address; addresses stay hidden.</p>
+        <form asp-action="Send" method="post">
+            @Html.AntiForgeryToken()
+            <div asp-validation-summary="ModelOnly" class="text-danger"></div>
+            <div class="row g-3">
+                <div class="col-md-6"><label asp-for="CustomerEmail" class="form-label">Customer email</label><input asp-for="CustomerEmail" class="form-control" /><span asp-validation-for="CustomerEmail" class="text-danger"></span></div>
+                <div class="col-md-6"><label asp-for="ProductName" class="form-label">Product name</label><input asp-for="ProductName" class="form-control" /><span asp-validation-for="ProductName" class="text-danger"></span></div>
+                <div class="col-md-6"><label asp-for="ProductUrl" class="form-label">Product URL</label><input asp-for="ProductUrl" class="form-control" /><span asp-validation-for="ProductUrl" class="text-danger"></span></div>
+                <div class="col-md-6"><label asp-for="ImageUrl" class="form-label">Image URL</label><input asp-for="ImageUrl" class="form-control" /><span asp-validation-for="ImageUrl" class="text-danger"></span></div>
+            </div>
+            <button type="submit" class="btn btn-primary mt-3">Send test mail</button>
+        </form>
+    </div>
+</div>
+@if (Model.Result is not null) { <div class="alert alert-info" role="status" data-testid="result">@Model.Result</div> }
+<div class="card mb-4">
+    <div class="card-header">Polling</div>
+    <div class="card-body"><form asp-action="Polling" method="post">@Html.AntiForgeryToken()<button name="enabled" value="true" class="btn btn-outline-primary">Polling on</button> <button name="enabled" value="false" class="btn btn-outline-secondary">Polling off</button></form></div>
+</div>
+<div class="card">
+    <div class="card-header">Production pipeline action</div>
+    <div class="card-body">
+        <form asp-action="Action" method="post">
+            @Html.AntiForgeryToken()
+            <div class="row g-3 align-items-end">
+                <div class="col-md-4"><label for="action" class="form-label">Action</label><select id="action" name="action" class="form-select"><option>inbound</option><option>analyze</option><option>mockup</option><option>reply</option></select></div>
+                <div class="col-md-4"><label for="messageId" class="form-label">Message ID for analyze</label><input id="messageId" name="messageId" type="number" min="1" class="form-control" /></div>
+                <div class="col-md-4"><label for="revisionId" class="form-label">Revision ID for mockup</label><input id="revisionId" name="revisionId" type="number" min="1" class="form-control" /></div>
+                <div class="col-md-4"><label for="deliveryId" class="form-label">Delivery ID for reply</label><input id="deliveryId" name="deliveryId" type="number" min="1" class="form-control" /></div>
+                <div class="col-md-4"><label for="recipientEmail" class="form-label">Test recipient email for reply</label><input id="recipientEmail" name="recipientEmail" type="email" autocomplete="off" class="form-control" /><div class="form-text">Use configured test address. Other addresses blocked.</div></div>
+            </div>
+            <button type="submit" class="btn btn-primary mt-3">Run production action</button>
+        </form>
+    </div>
+</div>
+@section Scripts { <partial name="_ValidationScriptsPartial" /> }

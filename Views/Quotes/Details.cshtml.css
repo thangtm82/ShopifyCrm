@@ -1,0 +1,19 @@
+.quote-card { border-color: #e2e5e9; border-radius: .75rem; overflow: hidden; }
+.quote-card .card-header { padding: 1rem 1.25rem; background: #fff; border-bottom: 0; }
+.quote-card table { table-layout: fixed; }
+.quote-card th, .quote-card td { padding: .9rem 1.25rem; vertical-align: top; overflow-wrap: anywhere; }
+.quote-card thead th { background: #f5f6f8; color: #626871; font-weight: 500; }
+.quote-card tbody th { font-weight: 400; }
+.quote-card tbody tr:last-child > * { border-bottom: 0; }
+.quote-fields th:first-child { width: 38%; }
+.quote-files th:first-child { width: 42%; }
+.quote-files th:last-child { width: 25%; }
+.quote-response-value { white-space: pre-wrap; }
+@media (max-width: 575.98px) {
+    .quote-card th, .quote-card td { padding: .75rem; }
+    .quote-files thead { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
+    .quote-files, .quote-files tbody, .quote-files tr, .quote-files td { display: block; width: 100%; }
+    .quote-files td { border: 0; }
+    .quote-files tr + tr { border-top: 1px solid #e2e5e9; }
+    .quote-files td[data-label]::before { content: attr(data-label); display: block; color: #626871; font-size: .875rem; margin-bottom: .25rem; }
+}
