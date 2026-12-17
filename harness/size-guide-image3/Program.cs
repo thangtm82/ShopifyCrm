@@ -7,8 +7,7 @@ static void Check(bool passed, string name)
 }
 
 var plan = new MockupPlan("ready", "OFF proof", "ON scene", 30, "office", "room", "none", "",
-    "Test Logo - Custom LED Neon Sign", "description", "OFF alt", "ON alt")
-    { SizeGuidePrompt = "Isolate the sign." };
+    "Test Logo - Custom LED Neon Sign", "description", "OFF alt", "ON alt");
 
 var doc = new MockupDocument
 {
@@ -22,8 +21,7 @@ var doc = new MockupDocument
     Product = new() { ImageKeys = ["off", "on"] }
 };
 
-var prompt = MockupPolicy.SizeGuideGenerationPrompt(plan);
-Check(prompt.StartsWith(plan.SizeGuidePrompt!), "Stored size guide prompt is used");
+var prompt = MockupPolicy.SizeGuideGenerationPrompt();
 foreach (var requirement in new[] { "Image 2", "1024x1024", "transparent PNG", "#000000", "No measurements" })
     Check(prompt.Contains(requirement, StringComparison.Ordinal), $"Missing prompt requirement: {requirement}");
 Check(MockupPolicy.ImageCount == 2 && MockupPolicy.PlanImageCount(plan) == 2, "Two Shopify slots");
