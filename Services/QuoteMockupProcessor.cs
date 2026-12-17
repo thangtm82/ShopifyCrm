@@ -103,6 +103,14 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                 // Persist source and pinned notes before paid planning; PlanningInFlight cannot be reclaimed.
                 job.Document = JsonSerializer.Serialize(doc, MockupPolicy.Json);
                 await db.SaveChangesAsync(ct);
+                setStep("logo-classification");
+                var classificationPrompt = MockupPolicy.ClassificationPrompt(doc.Notes);
+                var sourceUri = SourcePreprocessor.DataUri(source.Png);
+                var logoType = (aiPort is null ? await ai.ClassifyLogoAsync(classificationPrompt, sourceUri, ct)
+                    : await aiPort.ClassifyLogoAsync(classificationPrompt, sourceUri, ct)).Trim();
+                doc.Notes = MockupPolicy.WithClassifiedSize(doc.Notes, logoType);
+                job.Document = JsonSerializer.Serialize(doc, MockupPolicy.Json);
+                await db.SaveChangesAsync(ct);
                 setStep("planning-request");
                 var content = aiPort is null ? await ai.GetMockupContentAsync(MockupPolicy.PlanningPrompt(doc.Notes), SourcePreprocessor.DataUri(source.Png), ct) : await aiPort.PlanAsync(MockupPolicy.PlanningPrompt(doc.Notes), SourcePreprocessor.DataUri(source.Png), ct);
                 setStep("plan-policy");
