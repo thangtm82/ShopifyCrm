@@ -42,4 +42,5 @@ Check(ProductRetryPolicy.HasSelectedPair(restored), "Historical pair with no loc
 Check(MockupPolicy.HasLegacyImages(plan with { Image3Prompt = "old gallery slot" }), "Historical slot 3 remains legacy");
 Check(!MockupPolicy.HasLegacyImages(plan), "New size guide does not become a legacy slot");
 
+Check(ShopifyGraphQL.SizeGuideFileName("gid://shopify/Product/12345") == "12345.png", "Deterministic Shopify filename");
 Console.WriteLine("Size guide policy and product-pair checks passed.");
