@@ -40,4 +40,13 @@ public static class ProductPricingPolicy
         "custom" or null => CustomSizeVariants,
         _ => throw new ArgumentException("Invalid LogoType.", nameof(logoType))
     };
+    public static int[] GetSupportedSizes(string? logoType) => GetVariants(logoType).Keys
+        .Select(label => int.Parse(label[..label.IndexOf("in", StringComparison.Ordinal)], System.Globalization.CultureInfo.InvariantCulture))
+        .OrderBy(size => size).ToArray();
+
+    public static int GetNearestSize(string? logoType, decimal requestedSize) =>
+        GetSupportedSizes(logoType).OrderBy(size => Math.Abs(size - requestedSize)).ThenByDescending(size => size).First();
+
+    public static string GetSizeLabel(string? logoType, int size) =>
+        GetVariants(logoType).Keys.Single(label => label.StartsWith(size.ToString(System.Globalization.CultureInfo.InvariantCulture) + "in | ", StringComparison.Ordinal));
 }
