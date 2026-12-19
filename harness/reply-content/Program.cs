@@ -62,6 +62,46 @@ Check(empty.FailureCode is null && !empty.HasArtworkCandidates && emptyPaths.Any
 var (remote, _) = await ReadImages("""<p>Change color<img src="https://example.invalid/sample.png"></p>""", [], []);
 Check(remote.FailureCode is null && remote.HasArtworkCandidates, "unverified remote image requires review without fetching external URL");
 
+Check(ReplyMockupPolicy.SelectReferenceImages(ReplyContentExtractor.ExtractLatestReply(plainReply), withUnknown.Images).Length == 0,
+    "unclassified inline inventory is not a current visual reference");
+Check(ReplyMockupPolicy.SelectReferenceImages(latest, mixed.Images).Single().ContentId == "new-cid",
+    "verified current inline image is a visual reference");
+Check(ReplyMockupPolicy.SelectReferenceImages(ReplyContentExtractor.ExtractLatestReply(plainReply), withAttachment.Images).Single().Id == "14",
+    "verified direct attachment is a visual reference");
+
+// Business rules: only the customer's text determines intent.
+// AI-provided paths/IDs and the presence of reference images are deliberately irrelevant.
+AiDecision Change(string intent, string text, string refs = "[]") => new(intent, .98m, text, text, refs, false, "test");
+var colorDecision = Change("COLOR_CHANGE", request, """["https://example.invalid/untrusted-ai-path"]""");
+Check(ReplyMessageAnalysis.Classify(request, colorDecision, "custom").Changes is not null, "lighting request creates mockup regardless of AI reference data");
+Check(ReplyMessageAnalysis.Classify(request, colorDecision with { ImageReferences = "[]" }, "custom").Changes is not null, "lighting request does not require any reference IDs");
+const string newVersion = "Please make a new mockup with a new design.";
+Check(ReplyMessageAnalysis.Classify(newVersion, Change("DESIGN_CHANGE", newVersion), "custom").Changes is not null, "new design wording is not replacement");
+const string font = "Hãy thay đổi font chữ logo.";
+Check(ReplyMessageAnalysis.Classify(font, Change("DESIGN_CHANGE", font), "text").Changes is not null, "text logo font change");
+Check(ReplyMessageAnalysis.Classify(font, Change("DESIGN_CHANGE", font), "custom").Reason == "reply_font_requires_text_logo", "custom logo font change requires review");
+Check(ReplyMessageAnalysis.Classify(font, Change("DESIGN_CHANGE", font), null).Review, "unknown original logo type requires review");
+const string fontSize = "Change font to a smaller cursive typeface.";
+Check(ReplyMessageAnalysis.Classify(fontSize, Change("DESIGN_CHANGE", fontSize), "text").Changes is not null, "font size wording is not a sign width change");
+const string softGlow = "Please make the glow smaller and softer.";
+Check(ReplyMessageAnalysis.Classify(softGlow, Change("COLOR_CHANGE", softGlow), "custom").Changes is not null, "smaller glow is not a size change");
+const string replace = "Replace the existing logo with the attached logo.";
+Check(ReplyMessageAnalysis.Classify(replace, Change("LOGO_CHANGE", replace), "text").Reason == "replacement_artwork_review", "explicit logo replacement remains manual");
+Check(ReplyMessageAnalysis.Classify("How much does it cost?", Change("PRICE_INQUIRY", "How much does it cost?"), "text").Changes is null, "attachment does not turn price inquiry into revision");
+Check(ReplyMessageAnalysis.Classify("See attachment", Change("UNCLEAR", "See attachment"), "text").Changes is null, "attachment alone cannot create");
+const string matchRef = "Change the color like the attached image.";
+Check(ReplyMessageAnalysis.Classify(matchRef, Change("COLOR_CHANGE", matchRef), "custom").Changes is not null, "explicit reference-driven color change is actionable from text alone");
+const string size = "Change the size to 25 in.";
+Check(ReplyMessageAnalysis.Classify(size, Change("SIZE_CHANGE", size), "text").Width == 25, "text catalog size");
+Check(ReplyMessageAnalysis.Classify(size, Change("SIZE_CHANGE", size), "custom").Review, "invalid custom catalog size");
+Check(ReplyMessageAnalysis.Classify(request, colorDecision with { Confidence = .8m }, "text").Review, "confidence guard remains");
+
+var pinnedReferences = new[] { new ReplyReferenceImage(17, new string('a', 64)), new ReplyReferenceImage(18, new string('b', 64)) };
+Check(ReplyMockupPolicy.ValidReferences(pinnedReferences), "validated reference IDs and hashes are handoff metadata");
+Check(!ReplyMockupPolicy.ValidReferences([pinnedReferences[0], pinnedReferences[0]]), "duplicate reference IDs rejected");
+Check(ReplyMockupPolicy.OriginalLogoType("""{"plan":{"logoType":"text"}}""") == "text", "read stored original logo type");
+Check(ReplyMockupPolicy.OriginalSelectedSize("""{"plan":{"logoType":"text","size":25}}""", "text") == 25, "preserve original text-logo size");
+
 Console.WriteLine("ReplyContent checks passed.");
 
 static void Check(bool value, string label)
