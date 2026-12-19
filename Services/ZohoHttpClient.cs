@@ -92,6 +92,8 @@ public sealed class ZohoHttpClient(HttpClient http, ZohoMailOptions options, Zoh
     public async Task<ZohoReplyImagesResult> GetVerifiedReplyImagesAsync(string accountId, string folderId, string messageId, string body, CancellationToken ct)
     {
         if (!ValidId(accountId) || !ValidId(folderId) || !ValidId(messageId)) return new([], "invalid_id");
+        var latest = ReplyContentExtractor.ExtractLatestReply(body);
+        if (!latest.IsVerified) return new([], "reply_body_not_verified");
         var root = $"{options.BaseUrl.TrimEnd('/')}/api/accounts/{accountId}/folders/{folderId}/messages/{messageId}";
         try
         {
@@ -113,11 +115,12 @@ public sealed class ZohoHttpClient(HttpClient http, ZohoMailOptions options, Zoh
             if (hasCandidates ? !attachmentsKnown || !inlineKnown : !await VerifyEmptyInventoryAsync(root, messageId, folderId, accountId, ct))
                 return new([], "incomplete_inventory");
 
-            var cids = inline.Select(item => item.Cid!).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (InlineReferences(body).Any(reference => !cids.Contains(reference.ContentId))) return new([], "incomplete_inventory");
+            var cids = inline.Select(item => ReplyContentExtractor.NormalizeContentId(item.Cid!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (latest.InlineContentIds.Any(cid => !cids.Contains(cid))) return new([], "incomplete_inventory");
 
+            var replyItems = ExtractReplyImages(attachments, inline, latest);
             var images = new List<ZohoReplyImagePayload>();
-            foreach (var item in attachments.Concat(inline))
+            foreach (var item in replyItems)
             {
                 if (!ValidImage(item.Name, item.Type)) continue;
                 var path = item.Cid is { } cid
@@ -129,7 +132,7 @@ public sealed class ZohoHttpClient(HttpClient http, ZohoMailOptions options, Zoh
                 images.Add(image);
             }
             // Unsupported files still count as possible replacement artwork. Never fall back to old art.
-            return new(images, HasArtworkCandidates: hasCandidates);
+            return new(images, HasArtworkCandidates: replyItems.Length > 0 || latest.HasUnresolvedImages);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is JsonException or HttpRequestException or InvalidOperationException or IOException or OperationCanceledException)
@@ -137,6 +140,11 @@ public sealed class ZohoHttpClient(HttpClient http, ZohoMailOptions options, Zoh
     }
 
     private sealed record AttachmentInfo(string Id, string? Cid, string Name, string Type, long? Size);
+
+    private static AttachmentInfo[] ExtractReplyImages(IEnumerable<AttachmentInfo> attachments, IEnumerable<AttachmentInfo> inline, LatestReply latest)
+        // Ordinary attachments and unclassified inline inventory must remain candidates.
+        // Ignore a CID only when it appears exclusively in the recognized quoted content.
+        => attachments.Concat(inline.Where(item => !latest.IsQuotedOnly(item.Cid!))).ToArray();
 
     private async Task<bool> VerifyEmptyInventoryAsync(string root, string messageId, string folderId, string accountId, CancellationToken ct)
     {
@@ -171,8 +179,8 @@ public sealed class ZohoHttpClient(HttpClient http, ZohoMailOptions options, Zoh
             var id = Identifier(item, "attachmentId");
             var cid = isInline ? String(item, "cid") : null;
             var name = String(item, "attachmentName", "fileName");
-            if (id is null || !ValidId(id) || isInline && (cid!.Length is 0 or > 512 || cid.Contains('\0')) ||
-                name.Length is 0 or > 255 || name.Contains('\0') || SafeName(name) != name || !seen.Add(cid ?? id)) return false;
+            if (id is null || !ValidId(id) || isInline && (cid!.Length is 0 or > 512 || ReplyContentExtractor.NormalizeContentId(cid).Length == 0 || cid.Any(char.IsControl)) ||
+                name.Length is 0 or > 255 || name.Contains('\0') || SafeName(name) != name || !seen.Add(cid is null ? id : ReplyContentExtractor.NormalizeContentId(cid))) return false;
             long? size = null;
             if (item.TryGetProperty("attachmentSize", out _))
             {

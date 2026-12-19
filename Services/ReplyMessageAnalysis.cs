@@ -1,4 +1,3 @@
-using System.Net;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -17,7 +16,6 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
     private const InboundMessageState Completed = InboundMessageState.ReplyAnalysisCompleted;
     private static readonly Regex Replacement = new(@"\b(?:attach\w*|upload\w*|replac\w*|(?:new|different|instead|other)\s+(?:logo|artwork|image|file|design)|đính\s+kèm|tải\s+lên|thay\s+(?:logo|ảnh|hình|mẫu))\b|https?://|cid:|/mail/ImageDisplay", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private const RegexOptions TextOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking;
-    private static readonly Regex QuoteBoundary = new(@"<\s*blockquote\b|\b(?:gmail_quote|gmail_attr|yahoo_quoted|moz-cite-prefix|divRplyFwdMsg|zmail_extra)\b|(?:^|\r?\n|<br\s*/?>|</div>|</p>)\s*(?:>|on\s+[^\r\n<]+\s+wrote\s*:|-{2,}\s*(?:original message|forwarded message))", TextOptions);
     private static readonly Regex SizeCue = new(@"\b(?:size|siz(?:ing|ed)|resiz\w*|width|length|height|wid(?:e|er|est)|bigger|smaller|taller|shorter|larger|enlarge\w*|shrink\w*|kích\s+thước|rộng|dài|cao)\b", TextOptions);
     private static readonly Regex Dimension = new(@"\b(?<amount>[0-9]+(?:[.,][0-9]+)?)\s*-?\s*(?<unit>in\b|inch(?:es)?\b|cm\b|[""”″])", TextOptions);
     private static readonly Regex Number = new(@"[0-9]+(?:[.,][0-9]+)?", TextOptions);
@@ -97,23 +95,31 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         }
         if (target.Conversation.QuoteRecordId is not long quoteId)
             return await FinishAsync(target, Keep("quote_required", review: true), ct);
-        if (target.Body.Length > MaxAiBody || string.IsNullOrWhiteSpace(target.Body))
-            return await FinishAsync(target, Keep("reply_body_not_analyzable", review: true), ct);
-        // ponytail: review mixed replies rather than guess where quoted instructions end.
-        if (QuoteBoundary.IsMatch(WebUtility.HtmlDecode(target.Body)))
+        var latest = ReplyContentExtractor.ExtractLatestReply(target.Body);
+        if (!latest.IsVerified)
             return await FinishAsync(target, Keep("reply_body_not_verified", review: true), ct);
+        if (latest.Text.Length > MaxAiBody || string.IsNullOrWhiteSpace(latest.Text))
+            return await FinishAsync(target, Keep("reply_body_not_analyzable", review: true), ct);
+        // Pass the verified full body so the provider client can distinguish quoted-only CIDs.
         var images = await mail.GetVerifiedReplyImagesAsync(options.AccountId, folderId, target.ZohoMessageId, target.Body, ct);
         if (images.FailureCode != null || images.Images.Any(x => x.FailureCode != null || x.Content.Length == 0))
             return await FinishAsync(target, Keep("reply_images_unavailable", retry: true), ct);
         if (images.Images.Count > 0)
             await new EfConversationStore(db).SaveReplyImagesAsync(target, folderId, images.Images, ct);
-        var references = await db.ZohoReplyImages.AsNoTracking().Where(i => i.MessageId == messageId).OrderBy(i => i.Id).Take(20)
-            .Select(i => new { i.Id, i.FileName, i.ContentType, i.Size, i.Sha256 }).ToListAsync(ct);
-        var history = await db.ZohoConversationMessages.AsNoTracking().Where(x => x.ConversationId == target.ConversationId &&
+        // Older attempts may have persisted quoted inline images. Only reference the
+        // identities verified and returned for this latest-reply extraction.
+        var imageKeys = images.Images.Select(i => (i.Kind, i.Id, i.ContentId)).ToHashSet();
+        var storedImages = await db.ZohoReplyImages.AsNoTracking().Where(i => i.MessageId == messageId).OrderBy(i => i.Id)
+            .Select(i => new { i.Id, i.Kind, i.AttachmentId, i.ContentId, i.FileName, i.ContentType, i.Size, i.Sha256 }).ToListAsync(ct);
+        var references = storedImages.Where(i => imageKeys.Contains((i.Kind, i.AttachmentId, i.ContentId))).Take(20).ToArray();
+        var history = await db.ZohoConversationMessages.AsNoTracking().Include(x => x.Analysis).Where(x => x.ConversationId == target.ConversationId &&
                 x.ReceivedAt >= DateTime.UnixEpoch && x.ReceivedAt < target.ReceivedAt &&
                 (!x.IsInbound || x.State == Completed && x.Analysis!.AnalyzedContent != null))
             .OrderByDescending(x => x.ReceivedAt).ThenByDescending(x => x.Id).Take(7).ToListAsync(ct);
-        var turns = history.AsEnumerable().Reverse().Where(x => !QuoteBoundary.IsMatch(WebUtility.HtmlDecode(x.Body))).Select(Turn).Append(Turn(target)).ToArray();
+        var turns = history.AsEnumerable().Reverse()
+            .Select(x => (Message: x, Reply: ReplyContentExtractor.ExtractLatestReply(x.Analysis?.AnalyzedContent ?? x.Body)))
+            .Where(x => x.Reply.IsVerified && !string.IsNullOrWhiteSpace(x.Reply.Text))
+            .Select(x => Turn(x.Message, x.Reply.Text)).Append(Turn(target, latest.Text)).ToArray();
         AiDecision decision;
         try
         {
@@ -126,8 +132,9 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         {
             return await FinishAsync(target, Keep("ai_unavailable", retry: true), ct);
         }
-        var result = Classify(target.Body, decision, images.HasArtworkCandidates || references.Count > 0);
-        return await FinishAsync(target, result, ct);
+        var result = Classify(latest.Text, decision,
+            images.HasArtworkCandidates || images.Images.Count > 0 || latest.HasUnresolvedImages || latest.HasLinkReferences);
+        return await FinishAsync(target, result, ct, latest.Text);
     }
 
     private async Task<string?> FullBodyAsync(string folderId, string providerId, CancellationToken ct)
@@ -140,7 +147,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         return body is { Success: true, Content: { } text } ? text.Length is > 0 and <= MaxStoredBody ? text.Replace('\0', '\ufffd') : " " : null;
     }
 
-    private static string Turn(ZohoConversationMessage x) => $"[{(x.IsInbound ? "inbound" : "outbound")}] messageId={x.Id}; receivedAt={x.ReceivedAt:O}; body={x.Body[..Math.Min(x.Body.Length, MaxAiBody)]}";
+    private static string Turn(ZohoConversationMessage x, string text) => $"[{(x.IsInbound ? "inbound" : "outbound")}] messageId={x.Id}; receivedAt={x.ReceivedAt:O}; body={text[..Math.Min(text.Length, MaxAiBody)]}";
 
     private sealed record Outcome(string Reason, bool Review, bool Retry, AiDecision? Decision = null, string? Changes = null, int? Width = null);
     private static Outcome Keep(string reason, bool review = false, bool retry = false, AiDecision? decision = null) => new(reason, review || retry, retry, decision);
@@ -160,7 +167,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         if (hasImages || intent == "LOGO_CHANGE" || d.ImageReferences != "[]" || Replacement.IsMatch(body) ||
             Replacement.IsMatch(d.RequestedChanges) || Replacement.IsMatch(d.CustomerRequest))
             return Keep("replacement_artwork_review", review: true, decision: d);
-        var text = WebUtility.HtmlDecode(Regex.Replace(body, @"<[^>]*>", " ", TextOptions));
+        var text = body;
         int? width = null;
         if (intent == "SIZE_CHANGE" || SizeCue.IsMatch(text) || SizeCue.IsMatch(d.RequestedChanges) || Dimension.IsMatch(text) || Dimension.IsMatch(d.RequestedChanges))
         {
@@ -184,7 +191,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         return dimensions[0].Groups["unit"].Value.Equals("cm", StringComparison.OrdinalIgnoreCase) ? amount / 2.54m : amount;
     }
 
-    private async Task<bool> FinishAsync(ZohoConversationMessage target, Outcome result, CancellationToken ct)
+    private async Task<bool> FinishAsync(ZohoConversationMessage target, Outcome result, CancellationToken ct, string? analyzedContent = null)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
         // Serialize decision writers by persisted MessageId, without holding a lock across provider calls.
@@ -217,7 +224,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         analysis.CustomerRequest = Bound(result.Decision?.CustomerRequest);
         analysis.RequestedChanges = Bound(result.Decision?.RequestedChanges);
         analysis.ImageReferences = "[]"; // Only validated persisted source identifiers are forwarded, never AI paths/URLs.
-        analysis.AnalyzedContent = message.Body.Length <= MaxAiBody && result.Decision is not null ? message.Body : null;
+        analysis.AnalyzedContent = result.Decision is not null ? analyzedContent : null;
         analysis.CreatedAt = DateTime.UtcNow;
         if (!result.Retry) message.State = Completed;
         await db.SaveChangesAsync(ct);
