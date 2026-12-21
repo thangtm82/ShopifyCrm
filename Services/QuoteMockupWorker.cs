@@ -58,6 +58,7 @@ public sealed class QuoteMockupWorker(IServiceScopeFactory scopes, QuoteMockupWo
         long afterId = 0;
         var queued = 0;
         var review = 0;
+        var recovered = 0;
         while (true)
         {
             var now = DateTime.UtcNow;
@@ -67,7 +68,10 @@ public sealed class QuoteMockupWorker(IServiceScopeFactory scopes, QuoteMockupWo
                 .Where(q => q.Id > afterId && q.CreatedAt <= now && (q.CreatedAt >= cutoff ||
                         q.ExternalId == 0 && q.Object == "requote" && q.RequoteIdempotencyKey != null &&
                         q.RequoteIdempotencyKey.StartsWith(QuoteRecord.ReplyRequoteKeyPrefix))
-                    && q.Status == QuoteStatus.NewlySynced && q.Mockup == null && !q.History.Any(h => h.Actor != JobTimeline.Actor))
+                    && ((q.Status == QuoteStatus.NewlySynced && q.Mockup == null && !q.History.Any(h => h.Actor != JobTimeline.Actor)) ||
+                        (q.ExternalId == 0 && q.Object == "requote" && q.Type == "re_design" &&
+                         q.Status == QuoteStatus.Accepted && q.Mockup != null && q.Mockup.State == "NeedsReview" &&
+                         q.Mockup.Revision == 0 && q.Files.Any(f => f.Url != null && f.Url.EndsWith("&incomplete=1")))))
                 .OrderBy(q => q.Id).Select(q => q.Id).Take(100).ToListAsync(ct);
             foreach (var id in ids)
             {
@@ -81,6 +85,22 @@ public sealed class QuoteMockupWorker(IServiceScopeFactory scopes, QuoteMockupWo
                 await db.Entry(quote).Collection(q => q.Responses).LoadAsync(ct);
                 // Recheck eligibility and age after acquiring the row lock.
                 var enqueueTime = DateTime.UtcNow;
+                if (quote.Mockup is { } existing)
+                {
+                    // Recover only an exact legacy enqueue-only rejection with the old inventory
+                    // flag. Stay on the same job ID; never delete history/artifacts or reset paid work.
+                    if (!MockupPolicy.CanRecoverLegacyIncompleteReply(quote, enqueueTime) ||
+                        await db.MockupArtifacts.AnyAsync(a => a.QuoteMockupId == existing.Id, ct)) continue;
+                    var reopened = MockupPolicy.Enqueue(quote)!;
+                    existing.State = reopened.State;
+                    existing.Document = reopened.Document;
+                    existing.Revision++;
+                    existing.UpdatedAt = enqueueTime;
+                    QuoteWorkflow.Change(quote, QuoteStatus.CreatingMockup,
+                        "Legacy incomplete reply source requeued; each image will be verified before planning.");
+                    recovered++;
+                    continue;
+                }
                 var sourceReview = MockupPolicy.CanQueueReplySourceReview(quote, enqueueTime);
                 if (!sourceReview && !MockupPolicy.CanAutoEnqueue(quote, enqueueTime)) continue;
                 var mockup = MockupPolicy.Enqueue(quote);
@@ -98,7 +118,7 @@ public sealed class QuoteMockupWorker(IServiceScopeFactory scopes, QuoteMockupWo
             if (ids.Count < 100) break;
             afterId = ids[^1];
         }
-        log.LogInformation("Quote mockup scan completed. Queued={Queued}, NeedsReview={NeedsReview}.", queued, review);
+        log.LogInformation("Quote mockup scan completed. Queued={Queued}, NeedsReview={NeedsReview}, Recovered={Recovered}.", queued, review, recovered);
     }
 
     public async Task ProcessMockupsAsync(CancellationToken ct)

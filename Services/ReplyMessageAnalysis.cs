@@ -117,7 +117,6 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
                 Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(i.Content)).Equals(row.Sha256, StringComparison.OrdinalIgnoreCase)))
             .Select(row => new ReplyReferenceImage(row.Id, row.Sha256)).ToArray();
         if (!ReplyMockupPolicy.ValidReferences(references)) references = [];
-        var referenceImagesIncomplete = references.Length != imageKeys.Count || latest.HasUnresolvedImages;
         var history = await db.ZohoConversationMessages.AsNoTracking().Include(x => x.Analysis).Where(x => x.ConversationId == target.ConversationId &&
                 x.ReceivedAt >= DateTime.UnixEpoch && x.ReceivedAt < target.ReceivedAt &&
                 (!x.IsInbound || x.State == Completed && x.Analysis!.AnalyzedContent != null))
@@ -139,7 +138,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
             return await FinishAsync(target, Keep("ai_unavailable", retry: true), ct);
         }
         var result = Classify(latest.Text, decision);
-        return await FinishAsync(target, result, ct, latest.Text, references, referenceImagesIncomplete);
+        return await FinishAsync(target, result, ct, latest.Text, references);
     }
 
     private async Task<string?> FullBodyAsync(string folderId, string providerId, CancellationToken ct)
@@ -200,7 +199,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         return dimensions[0].Groups["unit"].Value.Equals("cm", StringComparison.OrdinalIgnoreCase) ? amount / 2.54m : amount;
     }
 
-    private async Task<bool> FinishAsync(ZohoConversationMessage target, Outcome result, CancellationToken ct, string? analyzedContent = null, ReplyReferenceImage[]? references = null, bool referenceImagesIncomplete = false)
+    private async Task<bool> FinishAsync(ZohoConversationMessage target, Outcome result, CancellationToken ct, string? analyzedContent = null, ReplyReferenceImage[]? references = null)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
         // Serialize decision writers by persisted MessageId, without holding a lock across provider calls.
@@ -221,7 +220,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
                 await db.MockupRevisions.AnyAsync(r => r.SourceMessageId == message.Id, ct))
                 result = result with { Reason = "requote_already_exists" };
             else
-                db.Quotes.Add(await ReplyQuoteMapper.BuildAsync(db, message, key, changes, references ?? [], referenceImagesIncomplete, ct));
+                db.Quotes.Add(await ReplyQuoteMapper.BuildAsync(db, message, key, changes, references ?? [], ct));
         }
         if (analysis is null) db.AiAnalyses.Add(analysis = new AiAnalysis { MessageId = message.Id });
         analysis.Intent = result.Changes is not null ? "CREATE_MOCKUP" : "KEEP_UNCHANGED";

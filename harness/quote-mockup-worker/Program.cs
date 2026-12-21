@@ -57,14 +57,27 @@ try
         Actor = "Operator", ChangedAt = now, Notes = "Manual review"
     });
     var locked = Reply(206, now.AddMinutes(-10));
+    var legacy = OldReview(Reply(208, now.AddDays(-1), incomplete: true));
+    var legacyClaimed = OldReview(Reply(209, now.AddDays(-1), incomplete: true));
+    legacyClaimed.Mockup!.Revision = 1;
+    var legacyWithArtifact = OldReview(Reply(210, now.AddDays(-1), incomplete: true));
+    legacyWithArtifact.Mockup!.Artifacts.Add(new MockupArtifact { Key = "retained", Png = [1, 2, 3] });
+    var legacyManual = OldReview(Reply(211, now.AddDays(-1), incomplete: true));
+    legacyManual.History.Add(new QuoteStatusChange
+    {
+        OldStatus = QuoteStatus.Accepted, NewStatus = QuoteStatus.Accepted,
+        Actor = "Operator", ChangedAt = now, Notes = "Manual review"
+    });
     await using (var scope = scopes.CreateAsyncScope())
     {
         var db = scope.ServiceProvider.GetRequiredService<CrmDbContext>();
         await db.Database.EnsureCreatedAsync();
-        db.Quotes.AddRange(recent, expired, reply, incomplete, noSource, future, reviewed, locked);
+        db.Quotes.AddRange(recent, expired, reply, incomplete, noSource, future, reviewed, locked,
+            legacy, legacyClaimed, legacyWithArtifact, legacyManual);
         await db.SaveChangesAsync();
     }
 
+    var legacyJobId = legacy.Mockup!.Id;
     // Two overlapping scans cannot duplicate jobs. A busy quote is deferred, not a
     // global blocker. Holding the old vendor advisory lock must not stop the scan.
     using var second = new QuoteMockupWorker(scopes, options, config, NullLogger<QuoteMockupWorker>.Instance);
@@ -85,8 +98,20 @@ try
     await CheckState(recent.Id, QuoteStatus.CreatingMockup, "Pending");
     await CheckState(expired.Id, QuoteStatus.NewlySynced, null);
     await CheckState(reply.Id, QuoteStatus.CreatingMockup, "Pending");
-    await CheckState(incomplete.Id, QuoteStatus.Accepted, "NeedsReview");
-    await CheckState(noSource.Id, QuoteStatus.NewlySynced, null);
+    await CheckState(incomplete.Id, QuoteStatus.CreatingMockup, "Pending");
+    await CheckState(noSource.Id, QuoteStatus.Accepted, "NeedsReview");
+    await CheckState(legacy.Id, QuoteStatus.CreatingMockup, "Pending");
+    await CheckState(legacyClaimed.Id, QuoteStatus.Accepted, "NeedsReview");
+    await CheckState(legacyWithArtifact.Id, QuoteStatus.Accepted, "NeedsReview");
+    await CheckState(legacyManual.Id, QuoteStatus.Accepted, "NeedsReview");
+    await using (var scope = scopes.CreateAsyncScope())
+    {
+        var db = scope.ServiceProvider.GetRequiredService<CrmDbContext>();
+        var recovered = await db.QuoteMockups.AsNoTracking().SingleAsync(m => m.QuoteRecordId == legacy.Id);
+        Check(recovered.Id == legacyJobId && recovered.Revision == 1 &&
+            JsonSerializer.Deserialize<MockupDocument>(recovered.Document, MockupPolicy.Json)!.SourceUrl!.EndsWith("&incomplete=1"),
+            "legacy review reopened once, same ID and untouched original locator");
+    }
     await CheckState(future.Id, QuoteStatus.NewlySynced, null);
     await CheckState(reviewed.Id, QuoteStatus.NewlySynced, null);
     await CheckState(locked.Id, QuoteStatus.CreatingMockup, "Pending");
@@ -114,7 +139,7 @@ try
     await using (var scope = scopes.CreateAsyncScope())
     {
         var db = scope.ServiceProvider.GetRequiredService<CrmDbContext>();
-        Check(await db.QuoteMockups.CountAsync() == 5, "exactly one job per eligible quote across multiple scans");
+        Check(await db.QuoteMockups.CountAsync() == 10, "exactly one job per eligible quote across multiple scans");
         Check(!await db.QuoteSyncStates.AnyAsync(), "mockup worker never initializes or writes the sync checkpoint");
     }
     // A successful vendor sync still only imports/checkpoints; it does not enqueue.
@@ -183,6 +208,20 @@ static QuoteRecord Reply(long messageId, DateTime createdAt, bool incomplete = f
     RequoteIdempotencyKey = QuoteRecord.ReplyRequoteKeyPrefix + messageId,
     Files = [new() { Kind = "customer_upload", Url = new ReplyDbImage(messageId, "logo.png", new string('a', 64), incomplete).Url, OriginalFilename = "logo.png" }]
 };
+
+static QuoteRecord OldReview(QuoteRecord quote)
+{
+    // Exact old worker behavior: review-only timeline and empty document, no provider calls.
+    JobTimeline.Add(quote, "enqueue", "review");
+    quote.Mockup = new QuoteMockup
+    {
+        Quote = quote, State = "NeedsReview",
+        Document = JsonSerializer.Serialize(new MockupDocument(), MockupPolicy.Json)
+    };
+    QuoteWorkflow.Change(quote, QuoteStatus.Accepted,
+        "Ảnh tham chiếu từ Reply thiếu, không hợp lệ hoặc vượt giới hạn tối đa 6 ảnh. Cần đối chiếu thủ công.");
+    return quote;
+}
 
 static void Check(bool condition, string message)
 {

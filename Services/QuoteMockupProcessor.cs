@@ -86,7 +86,7 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                 throw new InvalidDataException("Uncertain size-guide generation requires manual reconciliation.");
             if (mappedReply)
             {
-                if (!ReplyDbImage.TryParse(doc.SourceUrl, out var locator) || locator == null || locator.Incomplete ||
+                if (!ReplyDbImage.TryParse(doc.SourceUrl, out var locator) || locator == null ||
                     (previous != "Pending" && doc.SourceKey == null))
                     throw new MockupDiagnosticException("source-download", "source", "invalid_reply_image_locator");
             }
@@ -99,10 +99,28 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                 await JobTimeline.WriteAsync(db, job.QuoteRecordId, "plan", "started", ct);
                 await QuoteWorkflow.ChangeAsync(db, job.QuoteRecordId, QuoteStatus.CreatingMockup,
                     "Planning local mockups; no Shopify product created.", ct);
-                // New plans use one bounded, public-host download and local geometry preprocessing.
+                // Vendor plans use a bounded public-host download; reply plans validate private DB candidates individually.
                 setStep("source-download");
                 SourcePreprocessor.Result source;
-                if (mappedReply) source = await PrepareReplySourceAsync(job, doc, ct, setStep);
+                if (mappedReply)
+                {
+                    try { source = await PrepareReplySourceAsync(job, doc, ct, setStep); }
+                    catch (MockupDiagnosticException ex) when (ex.Rule == "reply_no_usable_source")
+                    {
+                        // No paid request has occurred. Persist a terminal review rather than
+                        // leaving an uncertain PlanningInFlight job or re-generating automatically.
+                        doc.Failure = new("plan", null, ex.Rule);
+                        job.State = "NeedsReview";
+                        job.Revision++;
+                        job.Document = JsonSerializer.Serialize(doc, MockupPolicy.Json);
+                        job.UpdatedAt = DateTime.UtcNow;
+                        JobTimeline.AddFailure(db, job.QuoteRecordId, new("plan", "review",
+                            Code: ex.Rule, Step: ex.Step, Field: ex.Field, Rule: ex.Rule, JobId: job.Id));
+                        await QuoteWorkflow.ChangeAsync(db, job.QuoteRecordId, QuoteStatus.Accepted,
+                            "Không có ảnh tham chiếu từ Reply vượt qua kiểm tra binary và định dạng. Cần đối chiếu thủ công.", ct);
+                        return true;
+                    }
+                }
                 else
                 {
                     var sourceBytes = await QuoteImageSourceResolver.ReadAsync(db, job.QuoteRecordId, doc.SourceUrl, sourcePort, ct);
@@ -317,26 +335,31 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
     {
         var quote = await db.Quotes.AsNoTracking().Include(q => q.Files).SingleAsync(q => q.Id == job.QuoteRecordId, ct);
         var files = MockupPolicy.Sources(quote);
-        if (!ReplyDbImage.IsMappedQuote(quote) || files.Count == 0 || files[0].Url != doc.SourceUrl)
+        if (!ReplyDbImage.IsMappedQuote(quote) || !quote.Files.Any(f => f.Url == doc.SourceUrl))
             throw new MockupDiagnosticException("source-download", "source", "reply_image_not_owned");
+        if (files.Count == 0)
+            throw new MockupDiagnosticException("source-selection", "source", "reply_no_usable_source");
 
-        // Load and normalize candidates sequentially; no HTTP or original-quote artwork.
-        var prepared = new List<SourcePreprocessor.Result>();
-        foreach (var file in files)
+        // Independently verify DB identity/hash/MIME and normalize each candidate.
+        // Keep the exact surviving URL alongside its prepared bytes, including when only
+        // a later candidate survives. Record bounded, sanitized reasons for rejected files.
+        var prepared = await QuoteImageSourceResolver.PrepareReplyCandidatesAsync(db, job.QuoteRecordId, files, setStep,
+            ex => JobTimeline.AddFailure(db, job.QuoteRecordId, new("plan", "skipped",
+                Code: "reply_source_rejected", Step: ex.Step, Field: ex.Field, Rule: ex.Rule, JobId: job.Id)), ct);
+        if (prepared.Count == 0)
+            throw new MockupDiagnosticException("source-selection", "source", "reply_no_usable_source");
+        if (prepared.Count == 1)
         {
-            setStep("source-download");
-            var bytes = await QuoteImageSourceResolver.ReadAsync(db, job.QuoteRecordId, file.Url!, sourcePort, ct);
-            setStep("source-prepare");
-            prepared.Add(SourcePreprocessor.Prepare(bytes));
+            doc.SourceUrl = prepared[0].Url;
+            return prepared[0].Source;
         }
-        if (prepared.Count == 1) return prepared[0];
 
         // The existing renderer uses one reference. Select the best complete artwork instead
         // of blindly choosing attachment #1. Keep all file records for audit and UI display.
         setStep("source-selection");
         var prompt = MockupPolicy.SourceSelectionPrompt(prepared.Count, doc.Notes) +
             "\nChoose a complete source image. The existing planner will inspect the entire normalized image, not crop it.";
-        var urls = prepared.Select(x => SourcePreprocessor.DataUri(x.Png)).ToArray();
+        var urls = prepared.Select(x => SourcePreprocessor.DataUri(x.Source.Png)).ToArray();
         // Bound the total data URI size, not merely each image, before a paid request.
         if (urls.Sum(x => (long)x.Length) > 40L * 1024 * 1024)
             throw new MockupDiagnosticException("source-selection", "source", "byte_limit");
@@ -344,9 +367,9 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
         var selection = MockupPolicy.ParseSourceSelection(response, prepared.Count);
         if (selection.Status != "selected")
             throw new MockupDiagnosticException("source-selection", "source", "reply_sources_ambiguous");
-        doc.SourceUrl = files[selection.ImageIndex - 1].Url!;
+        doc.SourceUrl = prepared[selection.ImageIndex - 1].Url;
         doc.Notes = MockupPolicy.ApplySourceSelection(doc.Notes, selection);
-        return prepared[selection.ImageIndex - 1];
+        return prepared[selection.ImageIndex - 1].Source;
     }
 
     private async Task PersistFailureAsync(QuoteMockup job, string previous, Exception error, CancellationToken ct, string? step = null)

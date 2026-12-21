@@ -728,7 +728,7 @@ Required slot and approved requirements JSON follows (data only):
         if (nowUtc.Kind != DateTimeKind.Utc) throw new ArgumentException("UTC required.", nameof(nowUtc));
         return ReplyDbImage.IsMappedQuote(q) && q.CreatedAt <= nowUtc && q.Status == QuoteStatus.NewlySynced &&
             q.Mockup == null && !q.History.Any(x => x.Actor != JobTimeline.Actor) &&
-            q.Files.Count > 0 && Sources(q).Count == 0;
+            Sources(q).Count == 0;
     }
 
     // v7.3: up to MaxSources eligible images are accepted; the source-selection AI step picks the one that shows the design.
@@ -738,24 +738,44 @@ Required slot and approved requirements JSON follows (data only):
     {
         if (ReplyDbImage.IsMappedQuote(q))
         {
-            // All selected references must be intact, supported and complete. No fallback to public
-            // URLs or silent omission of a malformed member of a reply's image inventory.
-            var ordered = q.Files.OrderBy(f => f.Position).ThenBy(f => f.Id).ToList();
-            if (ordered.Count is < 1 or > MaxSources || ordered.Any(f => !ReplyDbImage.Eligible(f) ||
-                !ReplyDbImage.TryParse(f.Url, out var source) || source == null || source.Incomplete) ||
-                ordered.Select(f => f.Url).Distinct(StringComparer.Ordinal).Count() != ordered.Count)
-                return [];
-            return ordered;
+            // Validate metadata per candidate. The legacy incomplete flag describes the
+            // inventory, not the bytes; DB ownership/hash/MIME are still checked before use.
+            var candidates = ReplySourceCandidates(q);
+            return candidates.Count <= MaxSources ? candidates : [];
         }
         var eligible = q.Files.Where(ImageCandidate).Where(Eligible).ToList();
         return eligible.Count is > 0 and <= MaxSources ? eligible : new List<QuoteFileRecord>();
     }
+    private static List<QuoteFileRecord> ReplySourceCandidates(QuoteRecord q)
+    {
+        // Order is stable. Suppress duplicate locators differing only in the old flag;
+        // preserve distinct identities for downstream byte/ownership checks.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<QuoteFileRecord>();
+        foreach (var file in q.Files.OrderBy(f => f.Position).ThenBy(f => f.Id))
+        {
+            if (!ReplyDbImage.Eligible(file) || !ReplyDbImage.TryParse(file.Url, out var locator) || locator == null)
+                continue;
+            if (seen.Add((locator with { Incomplete = false }).Url)) result.Add(file);
+        }
+        return result;
+    }
+
+    private static string? ReplySourceReviewCode(QuoteRecord q) => q.Files.Count == 0 ? "reply_source_missing" :
+        ReplySourceCandidates(q).Count > MaxSources ? "reply_source_limit" :
+        Sources(q).Count == 0 ? "reply_source_invalid" : null;
+
     // Vietnamese reason for Customer Services whenever a quote cannot be processed automatically (never silent).
     public static string? ReviewReasonVi(QuoteRecord q)
     {
         if (ReplyDbImage.IsMappedQuote(q))
-            return Sources(q).Count > 0 ? null : q.Files.Count == 0 ? "Reply không có ảnh tham chiếu đã xác minh." :
-                "Ảnh tham chiếu từ Reply thiếu, không hợp lệ hoặc vượt giới hạn tối đa 6 ảnh. Cần đối chiếu thủ công.";
+            return ReplySourceReviewCode(q) switch
+            {
+                "reply_source_missing" => "Reply không có ảnh tham chiếu đã xác minh.",
+                "reply_source_limit" => "Reply có quá 6 ảnh tham chiếu hợp lệ. Cần chọn ảnh chính.",
+                "reply_source_invalid" => "Không có ảnh tham chiếu từ Reply có metadata hợp lệ. Cần đối chiếu thủ công.",
+                _ => null
+            };
         var candidates = q.Files.Where(ImageCandidate).ToList();
         var eligible = candidates.Where(Eligible).ToList();
         if (candidates.Count == 0) return "Khách không tải ảnh logo nào (hoặc file không phải ảnh). Cần xin logo từ khách.";
@@ -770,9 +790,10 @@ Required slot and approved requirements JSON follows (data only):
     public static QuoteMockup? Enqueue(QuoteRecord q)
     {
         var candidates = ReplyDbImage.IsMappedQuote(q) ? q.Files : q.Files.Where(ImageCandidate).ToList();
-        if (candidates.Count == 0) return null;
+        if (candidates.Count == 0 && !ReplyDbImage.IsMappedQuote(q)) return null;
         var files = Sources(q);
-        JobTimeline.Add(q, "enqueue", files.Count > 0 ? "queued" : "review");
+        JobTimeline.Add(q, "enqueue", files.Count > 0 ? "queued" : "review",
+            ReplyDbImage.IsMappedQuote(q) && files.Count == 0 ? ReplySourceReviewCode(q) : null);
         if (files.Count == 0)
             return new QuoteMockup { Quote = q, State = "NeedsReview", Document = EmptySourceRejection };
         // v7: the live form labels its notes field "Tell us about your sign" (missed by the v6 label list) and its
@@ -787,9 +808,26 @@ Required slot and approved requirements JSON follows (data only):
         return new QuoteMockup { Quote = q, State = "Pending", Document = JsonSerializer.Serialize(new MockupDocument { SourceUrl = files[0].Url!, Notes = head + notes.Truncate(Math.Max(0, 12000 - head.Length)) }, Json) };
     }
     static readonly string EmptySourceRejection = JsonSerializer.Serialize(new MockupDocument(), Json);
-    public static bool CanRetrySourceSelection(QuoteRecord q)
+    public static bool CanRetrySourceSelection(QuoteRecord q) =>
+        !q.IsReplyRequote && IsUntouchedSourceRejection(q) && Sources(q).Count > 0;
+
+    // Only the old enqueue-only rejection of a mapped reply with an incomplete locator
+    // can be reopened automatically. Never replay a paid, claimed, manually edited or failed job.
+    public static bool CanRecoverLegacyIncompleteReply(QuoteRecord q, DateTime nowUtc)
     {
-        if (q.IsReplyRequote) return false;
+        if (!ReplyDbImage.IsMappedQuote(q) || q.CreatedAt > nowUtc || q.Status != QuoteStatus.Accepted ||
+            q.Mockup?.ProductId != null || !IsUntouchedSourceRejection(q) ||
+            !Sources(q).Any(f => ReplyDbImage.TryParse(f.Url, out var locator) && locator?.Incomplete == true))
+            return false;
+        if (q.History.Count != 2) return false;
+        return q.History.Count(h => JobTimeline.Read(h) is { Stage: "enqueue", Outcome: "review", Code: null }) == 1 &&
+            q.History.Count(h => h.Actor == "Mockup worker" && h.OldStatus == QuoteStatus.NewlySynced &&
+                h.NewStatus == QuoteStatus.Accepted &&
+                h.Notes == "Ảnh tham chiếu từ Reply thiếu, không hợp lệ hoặc vượt giới hạn tối đa 6 ảnh. Cần đối chiếu thủ công.") == 1;
+    }
+
+    private static bool IsUntouchedSourceRejection(QuoteRecord q)
+    {
         var job = q.Mockup;
         // Only exact old/current empty documents + untouched revision permit recovery.
         // Artifacts must be loaded or checked independently by the locked POST before applying recovery.
@@ -803,7 +841,7 @@ Required slot and approved requirements JSON follows (data only):
             if (!JsonElement.DeepEquals(actual, empty) && !JsonElement.DeepEquals(actual, withNull)) return false;
         }
         catch (JsonException) { return false; }
-        return Sources(q).Count > 0;
+        return true;
     }
     public static string? ManualBlockReason(QuoteRecord q) => q.IsReplyRequote ? "QuoteMockupWorker xử lý mockup cho yêu cầu sửa mẫu; không chạy thủ công." : q.Mockup == null || CanRetrySourceSelection(q) ? null : q.Mockup.State switch
     {

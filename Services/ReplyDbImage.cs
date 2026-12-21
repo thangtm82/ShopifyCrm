@@ -5,7 +5,8 @@ using ShopifyCrm.Models;
 namespace ShopifyCrm.Services;
 
 // Internal storage locator, not a network URL. Pin the bytes and keep the original
-// five-field file schema. The flag prevents automatic use of a partial inventory.
+// five-field file schema. Incomplete is a legacy inventory hint, not proof that
+// an individual image is invalid. Retain parsing for existing immutable payloads.
 public sealed record ReplyDbImage(long Id, string Filename, string Sha256, bool Incomplete)
 {
     private const string Prefix = "db://zoho-reply-images/";

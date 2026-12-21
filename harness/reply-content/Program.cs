@@ -206,7 +206,9 @@ await using (var db = factory.CreateDbContext())
 {
     Check(await db.Quotes.CountAsync() == 2 && await db.AiAnalyses.AnyAsync(x => x.MessageId == noImage.Id && x.Intent == "CREATE_MOCKUP"), "no source-image prerequisite for quote handoff");
     var quote = await db.Quotes.Include(q => q.Files).SingleAsync(q => q.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + noImage.Id);
-    Check(quote.Files.Count == 0 && !MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow), "no-image reply stays out of render queue");
+    Check(quote.Files.Count == 0 && !MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow) &&
+        MockupPolicy.CanQueueReplySourceReview(quote, DateTime.UtcNow) && MockupPolicy.Enqueue(quote)?.State == "NeedsReview",
+        "no-image reply stays out of render queue with explicit review");
     var other = await db.Quotes.Include(q => q.Files).SingleAsync(q => q.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + accepted.Id);
     // Even a copied locator in another mapped quote must not resolve a different reply's image.
     quote.Files.Add(new QuoteFileRecord { Kind = "customer_upload", OriginalFilename = "logo.png", Url = other.Files.Single().Url });
@@ -270,7 +272,57 @@ await using (var db = factory.CreateDbContext())
     var file = quote.Files.OrderBy(f => f.Position).Last();
     Check(ReplyDbImage.TryParse(file.Url, out var loc) && loc?.Filename == "reference 2.png" && file.Url!.Contains("%20"), "canonical filename escaping");
     file.Url += "&incomplete=1";
-    Check(!MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow) && MockupPolicy.CanQueueReplySourceReview(quote, DateTime.UtcNow) && MockupPolicy.Enqueue(quote)?.State == "NeedsReview", "partial reference inventory is sent to review, not render");
+    await db.SaveChangesAsync();
+    Check(MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow) && MockupPolicy.Sources(quote).Count == 2 &&
+        MockupPolicy.Enqueue(quote)?.State == "Pending", "legacy incomplete locator is an inventory hint, not a source veto");
+    Check((await QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, file.Url!, false, ct)).Bytes.SequenceEqual(png),
+        "legacy incomplete locator still reads verified bytes");
+    quote.Files.Add(new QuoteFileRecord { Position = 2, Kind = "customer_upload", Url = "db://invalid", OriginalFilename = "bad.png" });
+    quote.Files.Add(new QuoteFileRecord { Position = 3, Kind = "customer_upload", Url = file.Url.Replace("&incomplete=1", ""), OriginalFilename = file.OriginalFilename });
+    Check(MockupPolicy.Sources(quote).Count == 2, "invalid metadata and duplicate flag variant do not taint the eligible set");
+    // Both real fixture files are 1x1; neither is renderable.
+    var rejected = new List<string>();
+    var prepared = await QuoteImageSourceResolver.PrepareReplyCandidatesAsync(db, quote.Id,
+        MockupPolicy.Sources(quote), _ => { }, ex => rejected.Add(ex.Rule), ct);
+    Check(prepared.Count == 0 && rejected.Count == 2, "all unsuitable source bytes are rejected before paid work");
+}
+// Exact regression: an unresolved external signature plus a verified attached logo must not
+// tag the real attachment as incomplete. A tiny inline/attachment candidate is skipped and
+// the later good file's precise locator remains associated with its normalized bytes.
+byte[] tinyPng;
+using (var icon = new ImageMagick.MagickImage(ImageMagick.MagickColors.Black, 1, 1))
+    tinyPng = icon.ToByteArray(ImageMagick.MagickFormat.Png);
+byte[] largePng;
+using (var image = new ImageMagick.MagickImage(ImageMagick.MagickColors.Black, 64, 64))
+    largePng = image.ToByteArray(ImageMagick.MagickFormat.Png);
+var signatureReply = $"<div>{newVersion}<img src='https://example.invalid/signature.png'></div>";
+Check(ReplyContentExtractor.ExtractLatestReply(signatureReply).HasUnresolvedImages, "fixture has ancillary unresolved image");
+var mixedService = new ReplyMessageAnalysis(factory, new ReplyTestMail(signatureReply,
+    [reference with { Id = "tiny-icon", FileName = "tiny.png", Content = tinyPng },
+     reference with { Id = "real-logo", FileName = "real.png", Content = largePng }]),
+    mailOptions, new ReplyTestAi(Change("DESIGN_CHANGE", newVersion), newVersion));
+var mixedAccepted = await mixedService.AcceptAsync(inbound with { MessageId = "1006" }, ct) ?? throw new InvalidOperationException();
+Check(await mixedService.AnalyzeAsync(mixedAccepted.Id, ct), "unresolved ancillary HTML does not prevent quote");
+await using (var db = factory.CreateDbContext())
+{
+    var quote = await db.Quotes.Include(q => q.Files).SingleAsync(q => q.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + mixedAccepted.Id);
+    Check(quote.Files.Count == 2 && quote.Files.All(f => ReplyDbImage.TryParse(f.Url, out var locator) && locator?.Incomplete == false),
+        "new payload never spreads a global incomplete marker to verified files");
+    Check(MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow), "valid mapped metadata is queued");
+    var files = MockupPolicy.Sources(quote);
+    var rejected = new List<string>();
+    var prepared = await QuoteImageSourceResolver.PrepareReplyCandidatesAsync(db, quote.Id, files, _ => { },
+        ex => rejected.Add(ex.Rule), ct);
+    Check(prepared.Count == 1 && prepared[0].Url == files.Single(f => f.OriginalFilename == "real.png").Url &&
+        rejected.SequenceEqual(new[] { "dimensions" }), "skip the tiny candidate and retain the exact good source URL");
+
+    var good = await db.ZohoReplyImages.SingleAsync(i => i.MessageId == mixedAccepted.Id && i.FileName == "real.png");
+    good.Content = [0, 1, 2, 3];
+    await db.SaveChangesAsync();
+    rejected.Clear();
+    prepared = await QuoteImageSourceResolver.PrepareReplyCandidatesAsync(db, quote.Id, files, _ => { },
+        ex => rejected.Add(ex.Rule), ct);
+    Check(prepared.Count == 0 && rejected.Contains("reply_image_integrity"), "corrupt bytes remain rejected despite tolerant inventory");
 }
 var original = new QuoteRecord { ExternalId = 12345, Object = "quote", Type = "custom_design", CreatedAt = DateTime.UtcNow,
     Files = [new QuoteFileRecord { Kind = "customer_upload", OriginalFilename = "logo.png", Url = "https://example.invalid/logo.png" }] };

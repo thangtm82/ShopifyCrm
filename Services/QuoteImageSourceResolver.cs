@@ -21,7 +21,7 @@ public static class QuoteImageSourceResolver
 
     public static async Task<Image> ReadReplyAsync(CrmDbContext db, long quoteId, string url, bool displayOnly, CancellationToken ct)
     {
-        if (!ReplyDbImage.TryParse(url, out var reference) || reference == null || (!displayOnly && reference.Incomplete))
+        if (!ReplyDbImage.TryParse(url, out var reference) || reference == null)
             throw Failure("invalid_reply_image_locator");
         var quote = await db.Quotes.AsNoTracking().Include(q => q.Files).SingleOrDefaultAsync(q => q.Id == quoteId, ct);
         if (quote == null || !ReplyDbImage.IsMappedQuote(quote) ||
@@ -46,6 +46,32 @@ public static class QuoteImageSourceResolver
             "." + SourceConverter.Sniff(row.Content, null) != ext)
             throw Failure("reply_image_integrity");
         return new(row.Content, ext == ".jpg" ? "image/jpeg" : ext == ".png" ? "image/png" : "image/webp");
+    }
+
+    public sealed record PreparedSource(string Url, SourcePreprocessor.Result Source);
+
+    // A candidate may fail local validation without invalidating other verified images.
+    // Database/timeout/cancellation and unexpected failures still propagate; no HTTP fallback.
+    public static async Task<List<PreparedSource>> PrepareReplyCandidatesAsync(CrmDbContext db, long quoteId,
+        IReadOnlyList<QuoteFileRecord> candidates, Action<string> setStep, Action<MockupDiagnosticException> rejected, CancellationToken ct)
+    {
+        var prepared = new List<PreparedSource>();
+        foreach (var candidate in candidates)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                setStep("source-download");
+                var image = await ReadReplyAsync(db, quoteId, candidate.Url!, false, ct);
+                setStep("source-prepare");
+                prepared.Add(new(candidate.Url!, SourcePreprocessor.Prepare(image.Bytes)));
+            }
+            catch (MockupDiagnosticException ex) when (ex.Step is "source-download" or "source-prepare")
+            {
+                rejected(ex);
+            }
+        }
+        return prepared;
     }
 
     private static bool ReferenceAllowed(string? serializedRefs, long id)

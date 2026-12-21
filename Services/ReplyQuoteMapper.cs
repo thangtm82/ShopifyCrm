@@ -14,18 +14,18 @@ public static class ReplyQuoteMapper
     public const string AttachmentFieldId = "7a674c86-814e-4892-a9e0-665b14d11563";
 
     public static async Task<QuoteRecord> BuildAsync(CrmDbContext db, ZohoConversationMessage message, string key,
-        string changes, IReadOnlyList<ReplyReferenceImage> references, bool referenceImagesIncomplete, CancellationToken ct)
+        string changes, IReadOnlyList<ReplyReferenceImage> references, CancellationToken ct)
     {
         if (!ReplyDbImage.TryMessageId(key, out var messageId) || messageId != message.Id)
             throw new InvalidDataException("Reply quote key does not identify the message.");
         if (!ReplyMockupPolicy.ValidReferences(references)) throw new InvalidDataException("Invalid reply reference IDs.");
         var ids = references.Select(r => r.Id).ToArray();
         var rows = await db.ZohoReplyImages.AsNoTracking().Where(r => r.MessageId == messageId && ids.Contains(r.Id))
-            .Select(r => new { r.Id, r.FileName, r.ContentType, r.Sha256, r.Size }).ToListAsync(ct);
+            .Select(r => new { r.Id, r.FileName, r.ContentType, r.Sha256 }).ToListAsync(ct);
         var matched = references.Select(r => (Reference: r, Row: rows.SingleOrDefault(i => i.Id == r.Id &&
             string.Equals(i.Sha256, r.Sha256, StringComparison.OrdinalIgnoreCase)))).ToArray();
-        var incomplete = referenceImagesIncomplete || matched.Any(m => m.Row == null ||
-            m.Row.Size <= 0 || m.Row.Size > SourceConverter.MaxInputBytes || ReplyDbImage.ExtensionForMime(m.Row.ContentType) == null);
+        // Mapping preserves individually verified DB identities. Unresolved ancillary
+        // HTML images do not taint unrelated attachments; the renderer validates each candidate.
         var files = new JArray();
         foreach (var item in matched)
         {
@@ -34,7 +34,7 @@ public static class ReplyQuoteMapper
             var filename = ReplyDbImage.SafeFilename(row.FileName, "reply-image-" + row.Id.ToString(CultureInfo.InvariantCulture) + (ext ?? ""));
             var locatorName = Path.GetExtension(filename).Length == 0 && ext != null ? filename + ext : filename;
             if (locatorName.Length > 255) locatorName = "reply-image-" + row.Id.ToString(CultureInfo.InvariantCulture) + (ext ?? "");
-            var locator = new ReplyDbImage(row.Id, locatorName, item.Reference.Sha256, incomplete);
+            var locator = new ReplyDbImage(row.Id, locatorName, item.Reference.Sha256, false);
             files.Add(new JObject
             {
                 ["url"] = locator.Url, ["kind"] = "customer_upload", ["field_id"] = AttachmentFieldId,
