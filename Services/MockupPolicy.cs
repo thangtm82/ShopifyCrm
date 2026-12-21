@@ -826,6 +826,58 @@ Required slot and approved requirements JSON follows (data only):
                 h.Notes == "Ảnh tham chiếu từ Reply thiếu, không hợp lệ hoặc vượt giới hạn tối đa 6 ảnh. Cần đối chiếu thủ công.") == 1;
     }
 
+    // Repair only the previous version's pre-provider source review. A first claim
+    // and review advance revision 0 -> 2 (or 1 -> 3 after legacy enqueue recovery).
+    // Exact checkpoint shape and history prohibit retries of manually changed or paid work.
+    // The caller must also check artifacts in DB and revalidate an actual generic-MIME image.
+    public static bool CanRecoverLegacyMimeReview(QuoteRecord q, DateTime nowUtc)
+    {
+        if (nowUtc.Kind != DateTimeKind.Utc) throw new ArgumentException("UTC required.", nameof(nowUtc));
+        var job = q.Mockup;
+        if (!ReplyDbImage.IsMappedQuote(q) || q.CreatedAt > nowUtc || q.Status != QuoteStatus.Accepted ||
+            job is not { State: "NeedsReview", ProductId: null } ||
+            job.Revision is not (2 or 3) || job.Artifacts.Count != 0 || Sources(q).Count == 0)
+            return false;
+
+        try
+        {
+            var doc = JsonSerializer.Deserialize<MockupDocument>(job.Document, Json);
+            if (doc == null || !q.Files.Any(f => f.Url == doc.SourceUrl) ||
+                doc.Failure is not { Stage: "plan", Image: null, Reason: "reply_no_usable_source" })
+                return false;
+            var expected = new MockupDocument { SourceUrl = doc.SourceUrl, Notes = doc.Notes,
+                Failure = new("plan", null, "reply_no_usable_source") };
+            if (!JsonElement.DeepEquals(JsonSerializer.Deserialize<JsonElement>(job.Document),
+                JsonSerializer.SerializeToElement(expected, Json))) return false;
+        }
+        catch (JsonException) { return false; }
+
+        var entries = q.History.Where(h => h.Actor == JobTimeline.Actor).Select(JobTimeline.Read).ToArray();
+        var skipped = entries.Count(e => e is { Stage: "plan", Outcome: "skipped", Code: "reply_source_rejected" } && e.JobId == job.Id);
+        var oldRecovered = job.Revision == 3;
+        if (skipped is < 1 or > MaxSources || entries.Length != skipped + (oldRecovered ? 4 : 3) ||
+            entries.Count(e => e is { Stage: "enqueue", Outcome: "queued", Code: null }) != 1 ||
+            entries.Count(e => e is { Stage: "enqueue", Outcome: "review", Code: null }) != (oldRecovered ? 1 : 0) ||
+            entries.Count(e => e is { Stage: "plan", Outcome: "started" }) != 1 ||
+            entries.Count(e => e is { Stage: "plan", Outcome: "review", Code: "reply_no_usable_source" } && e.JobId == job.Id) != 1 ||
+            !entries.Any(e => e is { Stage: "plan", Outcome: "skipped", Code: "reply_source_rejected",
+                Step: "source-download", Rule: "reply_image_integrity" } && e.JobId == job.Id))
+            return false;
+
+        var statuses = q.History.Where(h => h.Actor != JobTimeline.Actor).ToArray();
+        if (statuses.Length != (oldRecovered ? 3 : 2) || statuses.Any(h => h.Actor != "Mockup worker") ||
+            statuses.Count(h => h.OldStatus == QuoteStatus.CreatingMockup && h.NewStatus == QuoteStatus.Accepted &&
+                h.Notes == "Không có ảnh tham chiếu từ Reply vượt qua kiểm tra binary và định dạng. Cần đối chiếu thủ công.") != 1)
+            return false;
+        if (oldRecovered)
+            return statuses.Count(h => h.OldStatus == QuoteStatus.NewlySynced && h.NewStatus == QuoteStatus.Accepted &&
+                h.Notes == "Ảnh tham chiếu từ Reply thiếu, không hợp lệ hoặc vượt giới hạn tối đa 6 ảnh. Cần đối chiếu thủ công.") == 1 &&
+                statuses.Count(h => h.OldStatus == QuoteStatus.Accepted && h.NewStatus == QuoteStatus.CreatingMockup &&
+                    h.Notes == "Legacy incomplete reply source requeued; each image will be verified before planning.") == 1;
+        return statuses.Count(h => h.OldStatus == QuoteStatus.NewlySynced && h.NewStatus == QuoteStatus.CreatingMockup &&
+            h.Notes == "Local mockup queued; no Shopify product created.") == 1;
+    }
+
     private static bool IsUntouchedSourceRejection(QuoteRecord q)
     {
         var job = q.Mockup;

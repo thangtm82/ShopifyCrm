@@ -58,6 +58,20 @@ public sealed record ReplyDbImage(long Id, string Filename, string Sha256, bool 
         "image/png" => ".png", "image/jpeg" => ".jpg", "image/webp" => ".webp", _ => null
     };
 
+    public static bool IsGenericMime(string? mime) => string.IsNullOrWhiteSpace(mime) ||
+        string.Equals(mime.Trim(), "application/octet-stream", StringComparison.OrdinalIgnoreCase);
+
+    // A generic transport MIME says nothing about the actual encoding. Only infer a
+    // supported raster from magic bytes; never override a specific conflicting MIME.
+    public static string NormalizeRasterMime(string? mime, string actualFormat) =>
+        IsGenericMime(mime) ? actualFormat switch
+        {
+            "png" => "image/png",
+            "jpg" => "image/jpeg",
+            "webp" => "image/webp",
+            _ => "application/octet-stream"
+        } : mime!;
+
     public static string RasterExtension(string? name)
     {
         var ext = Path.GetExtension(name ?? "").ToLowerInvariant();

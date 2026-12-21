@@ -71,7 +71,9 @@ public sealed class QuoteMockupWorker(IServiceScopeFactory scopes, QuoteMockupWo
                     && ((q.Status == QuoteStatus.NewlySynced && q.Mockup == null && !q.History.Any(h => h.Actor != JobTimeline.Actor)) ||
                         (q.ExternalId == 0 && q.Object == "requote" && q.Type == "re_design" &&
                          q.Status == QuoteStatus.Accepted && q.Mockup != null && q.Mockup.State == "NeedsReview" &&
-                         q.Mockup.Revision == 0 && q.Files.Any(f => f.Url != null && f.Url.EndsWith("&incomplete=1")))))
+                         ((q.Mockup.Revision == 0 && q.Files.Any(f => f.Url != null && f.Url.EndsWith("&incomplete=1"))) ||
+                           ((q.Mockup.Revision == 2 || q.Mockup.Revision == 3) &&
+                            EF.Functions.JsonContains(q.Mockup.Document, "{\"failure\":{\"stage\":\"plan\",\"reason\":\"reply_no_usable_source\"}}"))))))
                 .OrderBy(q => q.Id).Select(q => q.Id).Take(100).ToListAsync(ct);
             foreach (var id in ids)
             {
@@ -87,17 +89,22 @@ public sealed class QuoteMockupWorker(IServiceScopeFactory scopes, QuoteMockupWo
                 var enqueueTime = DateTime.UtcNow;
                 if (quote.Mockup is { } existing)
                 {
-                    // Recover only an exact legacy enqueue-only rejection with the old inventory
-                    // flag. Stay on the same job ID; never delete history/artifacts or reset paid work.
-                    if (!MockupPolicy.CanRecoverLegacyIncompleteReply(quote, enqueueTime) ||
+                    // Only exact historical pre-provider reviews are eligible. Reuse the job ID,
+                    // preserve history, and never reset claimed/paid work or existing artifacts.
+                    var incompleteReview = MockupPolicy.CanRecoverLegacyIncompleteReply(quote, enqueueTime);
+                    var mimeReview = MockupPolicy.CanRecoverLegacyMimeReview(quote, enqueueTime);
+                    if ((!incompleteReview && !mimeReview) ||
                         await db.MockupArtifacts.AnyAsync(a => a.QuoteMockupId == existing.Id, ct)) continue;
+                    if (mimeReview && !await QuoteImageSourceResolver.HasRecoverableGenericMimeSourceAsync(db, quote, ct))
+                        continue;
                     var reopened = MockupPolicy.Enqueue(quote)!;
                     existing.State = reopened.State;
                     existing.Document = reopened.Document;
                     existing.Revision++;
                     existing.UpdatedAt = enqueueTime;
                     QuoteWorkflow.Change(quote, QuoteStatus.CreatingMockup,
-                        "Legacy incomplete reply source requeued; each image will be verified before planning.");
+                        mimeReview ? "Legacy generic-MIME reply source requeued after verified binary check; no previous paid request."
+                            : "Legacy incomplete reply source requeued; each image will be verified before planning.");
                     recovered++;
                     continue;
                 }

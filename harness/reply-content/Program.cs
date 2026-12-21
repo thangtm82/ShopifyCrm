@@ -52,6 +52,12 @@ Check(shared.FailureCode is null && shared.Images.Count == 1 && shared.HasArtwor
 
 var (withAttachment, _) = await ReadImages(plainReply, [old], [attachment]);
 Check(withAttachment.FailureCode is null && withAttachment.Images.Single().Id == "14" && withAttachment.HasArtworkCandidates, "direct attachment remains a candidate");
+var (genericAttachment, _) = await ReadImages(plainReply, [], [attachment], "application/octet-stream");
+Check(genericAttachment.FailureCode is null && genericAttachment.Images.Single().ContentType == "image/png",
+    "verified Zoho octet-stream PNG gets its true raster MIME");
+var (conflictingAttachment, _) = await ReadImages(plainReply, [], [attachment], "image/jpeg");
+Check(conflictingAttachment.FailureCode is null && conflictingAttachment.Images.Single().ContentType == "image/jpeg",
+    "specific conflicting MIME is not silently overwritten");
 var (withUnknown, _) = await ReadImages(plainReply, [old, unknown], []);
 Check(withUnknown.FailureCode is null && withUnknown.Images.Single().ContentId == "unknown-cid" && withUnknown.HasArtworkCandidates, "unclassified inline metadata remains a candidate");
 var (unsupported, _) = await ReadImages(plainReply, [old], [pdf]);
@@ -177,6 +183,39 @@ await using (var db = factory.CreateDbContext())
     Check((await QuoteImageSourceResolver.ReadAsync(db, quote.Id, file.Url!, new RejectPublicSource(), ct)).SequenceEqual(png),
         "DB reader loads exact original bytes without public HTTP");
     Check(!MockupPolicy.SafeUrl(file.Url) && !MockupPolicy.Eligible(file), "public URL policy still rejects DB locators");
+    // Reproduce Quote 100: legacy stored generic ContentType, intact PNG and matching hashes.
+    stored.ContentType = "application/octet-stream";
+    await db.SaveChangesAsync();
+    var normalized = await QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, file.Url!, false, ct);
+    Check(normalized.ContentType == "image/png" && normalized.Bytes.SequenceEqual(png),
+        "legacy generic MIME PNG is accepted without rewriting stored data");
+    Check(await QuoteImageSourceResolver.HasRecoverableGenericMimeSourceAsync(db, quote, ct),
+        "verified generic source is suitable for legacy pre-provider recovery");
+    stored.ContentType = "image/jpeg";
+    await db.SaveChangesAsync();
+    await RejectRuleAsync(() => QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, file.Url!, false, ct),
+        "reply_image_format_mismatch", "concrete MIME conflicting with verified PNG fails");
+    stored.ContentType = "text/html";
+    await db.SaveChangesAsync();
+    await RejectRuleAsync(() => QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, file.Url!, false, ct),
+        "reply_image_invalid_mime", "specific non-image MIME cannot be normalized");
+    stored.ContentType = "application/octet-stream";
+    stored.Size++;
+    await db.SaveChangesAsync();
+    await RejectRuleAsync(() => QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, file.Url!, false, ct),
+        "reply_image_size_mismatch", "generic MIME does not bypass size checks");
+    stored.Size--;
+    var changed = (byte[])png.Clone();
+    changed[^1] ^= 1;
+    stored.Content = changed;
+    await db.SaveChangesAsync();
+    await RejectRuleAsync(() => QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, file.Url!, false, ct),
+        "reply_image_hash_mismatch", "generic MIME does not bypass binary hash checks");
+    Check(!await QuoteImageSourceResolver.HasRecoverableGenericMimeSourceAsync(db, quote, ct),
+        "corrupt generic source cannot trigger recovery");
+    stored.Content = png;
+    stored.ContentType = "image/png";
+    await db.SaveChangesAsync();
     await RejectAsync(() => QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, file.Url!.Replace(stored.Sha256, new string('a', 64)), false, ct),
         "modified locator refused by quote membership");
     stored.Content = [0, 1, 2, 3];
@@ -299,7 +338,7 @@ var signatureReply = $"<div>{newVersion}<img src='https://example.invalid/signat
 Check(ReplyContentExtractor.ExtractLatestReply(signatureReply).HasUnresolvedImages, "fixture has ancillary unresolved image");
 var mixedService = new ReplyMessageAnalysis(factory, new ReplyTestMail(signatureReply,
     [reference with { Id = "tiny-icon", FileName = "tiny.png", Content = tinyPng },
-     reference with { Id = "real-logo", FileName = "real.png", Content = largePng }]),
+     reference with { Id = "real-logo", FileName = "real.png", ContentType = "application/octet-stream", Content = largePng }]),
     mailOptions, new ReplyTestAi(Change("DESIGN_CHANGE", newVersion), newVersion));
 var mixedAccepted = await mixedService.AcceptAsync(inbound with { MessageId = "1006" }, ct) ?? throw new InvalidOperationException();
 Check(await mixedService.AnalyzeAsync(mixedAccepted.Id, ct), "unresolved ancillary HTML does not prevent quote");
@@ -317,12 +356,13 @@ await using (var db = factory.CreateDbContext())
         rejected.SequenceEqual(new[] { "dimensions" }), "skip the tiny candidate and retain the exact good source URL");
 
     var good = await db.ZohoReplyImages.SingleAsync(i => i.MessageId == mixedAccepted.Id && i.FileName == "real.png");
+    Check(good.ContentType == "image/png", "new generic-MIME body is stored under canonical image MIME");
     good.Content = [0, 1, 2, 3];
     await db.SaveChangesAsync();
     rejected.Clear();
     prepared = await QuoteImageSourceResolver.PrepareReplyCandidatesAsync(db, quote.Id, files, _ => { },
         ex => rejected.Add(ex.Rule), ct);
-    Check(prepared.Count == 0 && rejected.Contains("reply_image_integrity"), "corrupt bytes remain rejected despite tolerant inventory");
+    Check(prepared.Count == 0 && rejected.Contains("reply_image_size_mismatch"), "corrupt bytes remain rejected despite tolerant inventory");
 }
 var original = new QuoteRecord { ExternalId = 12345, Object = "quote", Type = "custom_design", CreatedAt = DateTime.UtcNow,
     Files = [new QuoteFileRecord { Kind = "customer_upload", OriginalFilename = "logo.png", Url = "https://example.invalid/logo.png" }] };
@@ -330,6 +370,13 @@ Check(MockupPolicy.CanAutoEnqueue(original, DateTime.UtcNow) && MockupPolicy.Sou
 Check(ReplyQuoteMapper.Sender("customer@example.invalid") == ("", "", "customer@example.invalid"), "sender email can be mapped without names");
 
 Console.WriteLine("ReplyContent checks passed.");
+
+static async Task RejectRuleAsync(Func<Task> action, string rule, string label)
+{
+    try { await action(); }
+    catch (MockupDiagnosticException ex) { Check(ex.Rule == rule, label); return; }
+    Check(false, label);
+}
 
 static async Task RejectAsync(Func<Task> action, string label)
 {
@@ -345,9 +392,9 @@ static void Check(bool value, string label)
     Console.WriteLine("PASS: " + label);
 }
 
-static async Task<(ZohoReplyImagesResult Result, List<string> Paths)> ReadImages(string body, InventoryItem[] inlineItems, InventoryItem[] attachments)
+static async Task<(ZohoReplyImagesResult Result, List<string> Paths)> ReadImages(string body, InventoryItem[] inlineItems, InventoryItem[] attachments, string downloadMime = "image/png")
 {
-    using var handler = new FakeZohoHandler(inlineItems, attachments);
+    using var handler = new FakeZohoHandler(inlineItems, attachments, downloadMime);
     using var http = new HttpClient(handler);
     var options = new ZohoMailOptions { AccountId = "1", FolderId = "2", AccessToken = "test-only" };
     var oauth = new ZohoOAuthClient(http, new ZohoOAuthOptions(), NullLogger<ZohoOAuthClient>.Instance);
@@ -358,7 +405,7 @@ static async Task<(ZohoReplyImagesResult Result, List<string> Paths)> ReadImages
 
 sealed record InventoryItem(string attachmentId, string? cid, string attachmentName, string contentType);
 
-sealed class FakeZohoHandler(InventoryItem[] inlineItems, InventoryItem[] attachments) : HttpMessageHandler
+sealed class FakeZohoHandler(InventoryItem[] inlineItems, InventoryItem[] attachments, string downloadMime) : HttpMessageHandler
 {
     public List<string> Paths { get; } = [];
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -381,7 +428,7 @@ sealed class FakeZohoHandler(InventoryItem[] inlineItems, InventoryItem[] attach
             // Valid one-pixel PNG; no real Zoho, AI, DB or image generator called.
             var bytes = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jU7sAAAAASUVORK5CYII=");
             var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
-            response.Content.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+            response.Content.Headers.ContentType = new MediaTypeHeaderValue(downloadMime);
             return Task.FromResult(response);
         }
         throw new InvalidOperationException("Unexpected endpoint: " + uri);

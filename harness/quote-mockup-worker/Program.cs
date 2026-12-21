@@ -77,6 +77,18 @@ try
         await db.SaveChangesAsync();
     }
 
+    QuoteRecord mimeLegacy, mimeAfterIncomplete, mimeCorrupt, mimeManual, mimeArtifact;
+    await using (var scope = scopes.CreateAsyncScope())
+    {
+        var db = scope.ServiceProvider.GetRequiredService<CrmDbContext>();
+        mimeLegacy = await SeedMimeReviewAsync(db, "mime-normal");
+        mimeAfterIncomplete = await SeedMimeReviewAsync(db, "mime-recovered-inventory", afterIncomplete: true);
+        mimeCorrupt = await SeedMimeReviewAsync(db, "mime-corrupt", corrupt: true);
+        mimeManual = await SeedMimeReviewAsync(db, "mime-manual", manual: true);
+        mimeArtifact = await SeedMimeReviewAsync(db, "mime-artifact", artifact: true);
+    }
+    var mimeJobId = mimeLegacy.Mockup!.Id;
+    var mimeAfterIncompleteJobId = mimeAfterIncomplete.Mockup!.Id;
     var legacyJobId = legacy.Mockup!.Id;
     // Two overlapping scans cannot duplicate jobs. A busy quote is deferred, not a
     // global blocker. Holding the old vendor advisory lock must not stop the scan.
@@ -115,6 +127,24 @@ try
     await CheckState(future.Id, QuoteStatus.NewlySynced, null);
     await CheckState(reviewed.Id, QuoteStatus.NewlySynced, null);
     await CheckState(locked.Id, QuoteStatus.CreatingMockup, "Pending");
+    await CheckState(mimeLegacy.Id, QuoteStatus.CreatingMockup, "Pending");
+    await CheckState(mimeAfterIncomplete.Id, QuoteStatus.CreatingMockup, "Pending");
+    await CheckState(mimeCorrupt.Id, QuoteStatus.Accepted, "NeedsReview");
+    await CheckState(mimeManual.Id, QuoteStatus.Accepted, "NeedsReview");
+    await CheckState(mimeArtifact.Id, QuoteStatus.Accepted, "NeedsReview");
+    await using (var scope = scopes.CreateAsyncScope())
+    {
+        var db = scope.ServiceProvider.GetRequiredService<CrmDbContext>();
+        var first = await db.QuoteMockups.AsNoTracking().SingleAsync(m => m.QuoteRecordId == mimeLegacy.Id);
+        var secondLegacy = await db.QuoteMockups.AsNoTracking().SingleAsync(m => m.QuoteRecordId == mimeAfterIncomplete.Id);
+        Check(first.Id == mimeJobId && first.Revision == 3 && secondLegacy.Id == mimeAfterIncompleteJobId && secondLegacy.Revision == 4,
+            "generic-MIME pre-provider review recovered exactly once in the original job");
+        Check(JsonSerializer.Deserialize<MockupDocument>(first.Document, MockupPolicy.Json)?.Failure == null &&
+            JsonSerializer.Deserialize<MockupDocument>(secondLegacy.Document, MockupPolicy.Json)?.Failure == null,
+            "only review checkpoint cleared for processing");
+        Check(await db.ZohoReplyImages.CountAsync(i => i.ContentType == "application/octet-stream") == 5,
+            "legacy image metadata stays unchanged");
+    }
 
     // The hosted loop also enqueues and drains new replies independently of API config.
     var newlyCreated = Reply(207, DateTime.UtcNow);
@@ -139,7 +169,7 @@ try
     await using (var scope = scopes.CreateAsyncScope())
     {
         var db = scope.ServiceProvider.GetRequiredService<CrmDbContext>();
-        Check(await db.QuoteMockups.CountAsync() == 10, "exactly one job per eligible quote across multiple scans");
+        Check(await db.QuoteMockups.CountAsync() == 15, "exactly one job per eligible quote across multiple scans");
         Check(!await db.QuoteSyncStates.AnyAsync(), "mockup worker never initializes or writes the sync checkpoint");
     }
     // A successful vendor sync still only imports/checkpoints; it does not enqueue.
@@ -220,6 +250,80 @@ static QuoteRecord OldReview(QuoteRecord quote)
     };
     QuoteWorkflow.Change(quote, QuoteStatus.Accepted,
         "Ảnh tham chiếu từ Reply thiếu, không hợp lệ hoặc vượt giới hạn tối đa 6 ảnh. Cần đối chiếu thủ công.");
+    return quote;
+}
+
+static async Task<QuoteRecord> SeedMimeReviewAsync(CrmDbContext db, string tag,
+    bool afterIncomplete = false, bool corrupt = false, bool manual = false, bool artifact = false)
+{
+    var now = DateTime.UtcNow;
+    // Real persisted image identity, membership and hash; no real provider calls.
+    var message = new ZohoConversationMessage
+    {
+        Conversation = new ZohoConversation { ThreadId = tag }, ZohoMessageId = tag,
+        IsInbound = true, FolderId = "2", ReceivedAt = now.AddMinutes(-3),
+        State = InboundMessageState.ReplyAnalysisCompleted
+    };
+    db.ZohoConversationMessages.Add(message);
+    await db.SaveChangesAsync();
+    byte[] png;
+    using (var image = new ImageMagick.MagickImage(ImageMagick.MagickColors.Black, 64, 64))
+        png = image.ToByteArray(ImageMagick.MagickFormat.Png);
+    var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(png)).ToLowerInvariant();
+    var storedBytes = (byte[])png.Clone();
+    if (corrupt) storedBytes[^1] ^= 1;
+    var source = new ZohoReplyImageRecord
+    {
+        MessageId = message.Id, ZohoMessageId = tag, FolderId = "2", Kind = "attachment", AttachmentId = "1",
+        FileName = "logo.png", ContentType = "application/octet-stream", Content = storedBytes,
+        Sha256 = hash, Size = png.LongLength
+    };
+    db.ZohoReplyImages.Add(source);
+    await db.SaveChangesAsync();
+    db.AiAnalyses.Add(new AiAnalysis { MessageId = message.Id, Intent = "CREATE_MOCKUP",
+        ImageReferences = JsonSerializer.Serialize(new[] { source.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) }) });
+
+    var quote = Reply(message.Id, now.AddMinutes(-2), afterIncomplete);
+    quote.Files[0].Url = new ReplyDbImage(source.Id, "logo.png", hash, afterIncomplete).Url;
+    if (afterIncomplete)
+    {
+        OldReview(quote);
+        var reopened = MockupPolicy.Enqueue(quote)!;
+        quote.Mockup!.Document = reopened.Document;
+        quote.Mockup.State = "Pending";
+        quote.Mockup.Revision = 1;
+        QuoteWorkflow.Change(quote, QuoteStatus.CreatingMockup,
+            "Legacy incomplete reply source requeued; each image will be verified before planning.");
+    }
+    else
+    {
+        quote.Mockup = MockupPolicy.Enqueue(quote)!;
+        QuoteWorkflow.Change(quote, QuoteStatus.CreatingMockup, "Local mockup queued; no Shopify product created.");
+    }
+    db.Quotes.Add(quote);
+    await db.SaveChangesAsync();
+
+    // Exact previous processor sequence: claim, plan start, local source rejection,
+    // review. No artifact or paid request was created.
+    var job = quote.Mockup!;
+    JobTimeline.Add(db, quote.Id, "plan", "started");
+    JobTimeline.AddFailure(db, quote.Id, new("plan", "skipped", Code: "reply_source_rejected",
+        Step: "source-download", Field: "source", Rule: "reply_image_integrity", JobId: job.Id));
+    JobTimeline.AddFailure(db, quote.Id, new("plan", "review", Code: "reply_no_usable_source",
+        Step: "source-selection", Field: "source", Rule: "reply_no_usable_source", JobId: job.Id));
+    var doc = JsonSerializer.Deserialize<MockupDocument>(job.Document, MockupPolicy.Json)!;
+    doc.Failure = new("plan", null, "reply_no_usable_source");
+    job.State = "NeedsReview";
+    job.Revision += 2;
+    job.Document = JsonSerializer.Serialize(doc, MockupPolicy.Json);
+    QuoteWorkflow.Change(quote, QuoteStatus.Accepted,
+        "Không có ảnh tham chiếu từ Reply vượt qua kiểm tra binary và định dạng. Cần đối chiếu thủ công.");
+    if (manual)
+        quote.History.Add(new QuoteStatusChange { OldStatus = QuoteStatus.Accepted, NewStatus = QuoteStatus.Accepted,
+            Actor = "Operator", ChangedAt = now, Notes = "Manual review" });
+    if (artifact)
+        db.MockupArtifacts.Add(new MockupArtifact { QuoteMockupId = job.Id, Key = "retained", Png = [1] });
+    await db.SaveChangesAsync();
     return quote;
 }
 

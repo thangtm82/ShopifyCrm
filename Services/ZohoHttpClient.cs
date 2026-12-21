@@ -255,7 +255,12 @@ public sealed class ZohoHttpClient(HttpClient http, ZohoMailOptions options, Zoh
                 verified.Size is long size && bytes.LongLength != size ||
                 response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() is "application/json" or "text/html" or "application/problem+json"))
                 return new(kind, id, cid, name, type, [], "invalid_image_response");
-            return new(kind, id, cid, name, response.Content.Headers.ContentType?.MediaType ?? type, bytes);
+            var responseType = response.Content.Headers.ContentType?.MediaType ?? type;
+            // Zoho can return application/octet-stream for an intact image. Use the sniffed
+            // raster MIME for a generic verified response; preserve specific MIME conflicts.
+            if (verified != null)
+                responseType = ReplyDbImage.NormalizeRasterMime(responseType, SourceConverter.Sniff(bytes, null));
+            return new(kind, id, cid, name, responseType, bytes);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (HttpRequestException) { return new(kind, id, cid, name, type, [], "provider_unavailable"); }
