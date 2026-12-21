@@ -68,10 +68,14 @@ public class QuoteSyncWorker(IServiceScopeFactory scopes, QuoteSyncOptions optio
                 await db.Entry(quote).Collection(q => q.Files).LoadAsync(ct);
                 await db.Entry(quote).Collection(q => q.Responses).LoadAsync(ct);
                 // Long sync/batch or lock wait must not bill an already expired quote.
-                if (!MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow)) continue;
+                var enqueueTime = DateTime.UtcNow;
+                var sourceReview = MockupPolicy.CanQueueReplySourceReview(quote, enqueueTime);
+                if (!sourceReview && !MockupPolicy.CanAutoEnqueue(quote, enqueueTime)) continue;
                 var mockup = MockupPolicy.Enqueue(quote);
                 if (mockup == null) continue;
-                QuoteWorkflow.Change(quote, QuoteStatus.CreatingMockup, "Local mockup queued; no Shopify product created.");
+                QuoteWorkflow.Change(quote, sourceReview ? QuoteStatus.Accepted : QuoteStatus.CreatingMockup,
+                    sourceReview ? MockupPolicy.ReviewReasonVi(quote) ?? "Reply source requires manual review."
+                        : "Local mockup queued; no Shopify product created.");
                 db.Add(mockup);
             }
             await db.SaveChangesAsync(ct);

@@ -1,0 +1,71 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using ShopifyCrm.Models;
+
+namespace ShopifyCrm.Services;
+
+// Database locators are only accepted for a locally mapped re_design quote. The quote
+// key binds the message; file membership, AI reference IDs, metadata and hash bind the bytes.
+public static class QuoteImageSourceResolver
+{
+    public sealed record Image(byte[] Bytes, string ContentType);
+
+    public static async Task<byte[]> ReadAsync(CrmDbContext db, long quoteId, string url, IQuoteSourcePort? publicSource, CancellationToken ct)
+    {
+        if (ReplyDbImage.IsInternal(url)) return (await ReadReplyAsync(db, quoteId, url, false, ct)).Bytes;
+        if (!MockupPolicy.SafeUrl(url)) throw Failure("unsafe_url");
+        return publicSource is null ? await SourcePreprocessor.DownloadPublicAsync(url, ct) : await publicSource.DownloadAsync(url, ct);
+    }
+
+    public static async Task<Image> ReadReplyAsync(CrmDbContext db, long quoteId, string url, bool displayOnly, CancellationToken ct)
+    {
+        if (!ReplyDbImage.TryParse(url, out var reference) || reference == null || (!displayOnly && reference.Incomplete))
+            throw Failure("invalid_reply_image_locator");
+        var quote = await db.Quotes.AsNoTracking().Include(q => q.Files).SingleOrDefaultAsync(q => q.Id == quoteId, ct);
+        if (quote == null || !ReplyDbImage.IsMappedQuote(quote) ||
+            !ReplyDbImage.TryMessageId(quote.RequoteIdempotencyKey, out var messageId) ||
+            !quote.Files.Any(f => f.Url == url && ReplyDbImage.Eligible(f)) ||
+            (!displayOnly && !MockupPolicy.Sources(quote).Any(f => f.Url == url)))
+            throw Failure("reply_image_not_owned");
+        var analysis = await db.AiAnalyses.AsNoTracking().Where(x => x.MessageId == messageId && x.Intent == "CREATE_MOCKUP")
+            .Select(x => x.ImageReferences).SingleOrDefaultAsync(ct);
+        if (!ReferenceAllowed(analysis, reference.Id)) throw Failure("reply_image_not_verified");
+
+        // Bound the stored length before selecting Content; still check length, hash and format on the retrieved bytes.
+        var row = await db.ZohoReplyImages.AsNoTracking()
+            .Where(i => i.Id == reference.Id && i.MessageId == messageId && i.Size > 0 && i.Size <= SourceConverter.MaxInputBytes)
+            .Select(i => new { i.Content, i.ContentType, i.FileName, i.Size, i.Sha256 }).SingleOrDefaultAsync(ct);
+        if (row == null) throw Failure("reply_image_missing");
+        var ext = ReplyDbImage.ExtensionForMime(row.ContentType);
+        if (ext == null || ext != ReplyDbImage.RasterExtension(reference.Filename) ||
+            row.Content.LongLength != row.Size || row.Content.LongLength > SourceConverter.MaxInputBytes ||
+            !string.Equals(row.Sha256, reference.Sha256, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Convert.ToHexString(SHA256.HashData(row.Content)), reference.Sha256, StringComparison.OrdinalIgnoreCase) ||
+            "." + SourceConverter.Sniff(row.Content, null) != ext)
+            throw Failure("reply_image_integrity");
+        return new(row.Content, ext == ".jpg" ? "image/jpeg" : ext == ".png" ? "image/png" : "image/webp");
+    }
+
+    private static bool ReferenceAllowed(string? serializedRefs, long id)
+    {
+        if (serializedRefs == null) return false;
+        try
+        {
+            var ids = JsonSerializer.Deserialize<string[]>(serializedRefs);
+            return ids?.Contains(id.ToString(CultureInfo.InvariantCulture), StringComparer.Ordinal) == true;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    public static async Task<bool> RequiresTextLogoAsync(CrmDbContext db, long quoteId, CancellationToken ct)
+    {
+        var quote = await db.Quotes.AsNoTracking().SingleAsync(q => q.Id == quoteId, ct);
+        if (!ReplyDbImage.IsMappedQuote(quote) || !ReplyDbImage.TryMessageId(quote.RequoteIdempotencyKey, out var messageId)) return false;
+        var analysis = await db.AiAnalyses.AsNoTracking().SingleAsync(a => a.MessageId == messageId, ct);
+        return ReplyMockupPolicy.HasFontChange(analysis.AnalyzedContent ?? "") || ReplyMockupPolicy.HasFontChange(analysis.RequestedChanges);
+    }
+
+    private static MockupDiagnosticException Failure(string code) => new("source-download", "source", code);
+}

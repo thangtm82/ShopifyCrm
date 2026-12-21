@@ -723,17 +723,39 @@ Required slot and approved requirements JSON follows (data only):
             || q.Status != QuoteStatus.NewlySynced || q.Mockup != null || q.History.Any(x => x.Actor != JobTimeline.Actor)) return false;
         return Sources(q).Count > 0;
     }
+    public static bool CanQueueReplySourceReview(QuoteRecord q, DateTime nowUtc)
+    {
+        if (nowUtc.Kind != DateTimeKind.Utc) throw new ArgumentException("UTC required.", nameof(nowUtc));
+        return ReplyDbImage.IsMappedQuote(q) && q.CreatedAt <= nowUtc && q.Status == QuoteStatus.NewlySynced &&
+            q.Mockup == null && !q.History.Any(x => x.Actor != JobTimeline.Actor) &&
+            q.Files.Count > 0 && Sources(q).Count == 0;
+    }
+
     // v7.3: up to MaxSources eligible images are accepted; the source-selection AI step picks the one that shows the design.
     // (v7.2 sent every quote with 2+ images to NeedsReview silently — quote "MITCELLO", 28/10/2026.)
     public const int MaxSources = 6;
     public static List<QuoteFileRecord> Sources(QuoteRecord q)
     {
+        if (ReplyDbImage.IsMappedQuote(q))
+        {
+            // All selected references must be intact, supported and complete. No fallback to public
+            // URLs or silent omission of a malformed member of a reply's image inventory.
+            var ordered = q.Files.OrderBy(f => f.Position).ThenBy(f => f.Id).ToList();
+            if (ordered.Count is < 1 or > MaxSources || ordered.Any(f => !ReplyDbImage.Eligible(f) ||
+                !ReplyDbImage.TryParse(f.Url, out var source) || source == null || source.Incomplete) ||
+                ordered.Select(f => f.Url).Distinct(StringComparer.Ordinal).Count() != ordered.Count)
+                return [];
+            return ordered;
+        }
         var eligible = q.Files.Where(ImageCandidate).Where(Eligible).ToList();
         return eligible.Count is > 0 and <= MaxSources ? eligible : new List<QuoteFileRecord>();
     }
     // Vietnamese reason for Customer Services whenever a quote cannot be processed automatically (never silent).
     public static string? ReviewReasonVi(QuoteRecord q)
     {
+        if (ReplyDbImage.IsMappedQuote(q))
+            return Sources(q).Count > 0 ? null : q.Files.Count == 0 ? "Reply không có ảnh tham chiếu đã xác minh." :
+                "Ảnh tham chiếu từ Reply thiếu, không hợp lệ hoặc vượt giới hạn tối đa 6 ảnh. Cần đối chiếu thủ công.";
         var candidates = q.Files.Where(ImageCandidate).ToList();
         var eligible = candidates.Where(Eligible).ToList();
         if (candidates.Count == 0) return "Khách không tải ảnh logo nào (hoặc file không phải ảnh). Cần xin logo từ khách.";
@@ -747,7 +769,7 @@ Required slot and approved requirements JSON follows (data only):
          $"Customer Services: mockup cannot run automatically.\nQuote ID: {quoteId}\nJob ID: {jobId}\n\nLý do: {reasonVi ?? ReviewReasonVi(q) ?? "Không rõ lý do — kiểm tra job."}");
     public static QuoteMockup? Enqueue(QuoteRecord q)
     {
-        var candidates = q.Files.Where(ImageCandidate).ToList();
+        var candidates = ReplyDbImage.IsMappedQuote(q) ? q.Files : q.Files.Where(ImageCandidate).ToList();
         if (candidates.Count == 0) return null;
         var files = Sources(q);
         JobTimeline.Add(q, "enqueue", files.Count > 0 ? "queued" : "review");
@@ -761,7 +783,7 @@ Required slot and approved requirements JSON follows (data only):
         var formSize = q.Responses.Where(x => FormSizeLabel.IsMatch(x.Label ?? "")).Select(x => Text(x.Value)).FirstOrDefault(x => ParseRequestedSize(x) != null);
         var requested = ParseRequestedSize(formSize) ?? ParseRequestedSize(notes) ?? DefaultSize;
         var head = "[CNS-REQUESTEDSIZE] " + requested.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\n"
-            + (files.Count > 1 ? "[CNS-SOURCES] " + JsonSerializer.Serialize(files.Select(f => f.Url!).ToArray()) + "\n" : "");
+            + (files.Count > 1 && !ReplyDbImage.IsMappedQuote(q) ? "[CNS-SOURCES] " + JsonSerializer.Serialize(files.Select(f => f.Url!).ToArray()) + "\n" : "");
         return new QuoteMockup { Quote = q, State = "Pending", Document = JsonSerializer.Serialize(new MockupDocument { SourceUrl = files[0].Url!, Notes = head + notes.Truncate(Math.Max(0, 12000 - head.Length)) }, Json) };
     }
     static readonly string EmptySourceRejection = JsonSerializer.Serialize(new MockupDocument(), Json);

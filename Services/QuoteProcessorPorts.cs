@@ -13,6 +13,7 @@ public interface IQuoteSourcePort { Task<byte[]> DownloadAsync(string url, Cance
 public interface IQuoteAiPort
 {
     Task<string> ClassifyLogoAsync(string prompt, string imageUrl, CancellationToken ct) => RewriteAsync(prompt, imageUrl, ct);
+    Task<string> SelectSourceAsync(string prompt, IReadOnlyList<string> imageUrls, CancellationToken ct) => throw new NotSupportedException("Multi-image source selection is not implemented by this port.");
     Task<MockupContent> PlanAsync(string prompt, string imageUrl, CancellationToken ct);
     Task<string> RewriteAsync(string prompt, string imageUrl, CancellationToken ct);
     Task<string> VerifyAsync(string policy, string originalUrl, byte[] png, CancellationToken ct);
@@ -46,6 +47,7 @@ public sealed class ProductionQuoteSource : IQuoteSourcePort
 public sealed class ProductionQuoteAi(OpenAIPrompt ai) : IQuoteAiPort
 {
     public Task<string> ClassifyLogoAsync(string p, string u, CancellationToken c) => ai.ClassifyLogoAsync(p, u, c);
+    public Task<string> SelectSourceAsync(string p, IReadOnlyList<string> urls, CancellationToken c) => ai.SelectSourceAsync(p, urls, c);
     public Task<MockupContent> PlanAsync(string p, string u, CancellationToken c) => ai.GetMockupContentAsync(p, u, c);
     public Task<string> RewriteAsync(string p, string u, CancellationToken c) => ai.RewriteDescriptionAsync(p, u, c);
     public Task<string> VerifyAsync(string p, string u, byte[] b, CancellationToken c) => ai.VerifyMockupAsync(p, u, b, c);

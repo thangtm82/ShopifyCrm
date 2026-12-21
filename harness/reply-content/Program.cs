@@ -115,7 +115,7 @@ var mailOptions = new ZohoMailOptions { AccountId = "1", FolderId = "2" };
 var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jU7sAAAAASUVORK5CYII=");
 var reference = new ZohoReplyImagePayload("attachment", "test-logo", null, "logo.png", "image/png", png);
 var inbound = new ZohoInboundEnvelope("1001", null, null, null, "search summary must not be analyzed", [],
-    Subject: "Re: Marketing campaign", Sender: "customer@example.invalid", ProviderReceivedAt: DateTime.UtcNow.AddMinutes(-1), FolderId: "2");
+    Subject: "Re: Marketing campaign", Sender: "Jane Doe <customer@example.invalid>", ProviderReceivedAt: DateTime.UtcNow.AddMinutes(-1), FolderId: "2");
 var fakeAi = new ReplyTestAi(colorDecision, request);
 var service = new ReplyMessageAnalysis(factory, new ReplyTestMail(plainReply, [reference]), mailOptions, fakeAi);
 var accepted = await service.AcceptAsync(inbound, ct) ?? throw new InvalidOperationException("Standalone reply was not accepted");
@@ -131,16 +131,66 @@ await using (var db = factory.CreateDbContext())
     var quote = await db.Quotes.Include(x => x.Files).Include(x => x.Responses).SingleAsync();
     Check(quote.IsReplyRequote && quote.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + accepted.Id &&
         quote.Status == QuoteStatus.NewlySynced, "create one new quote keyed by the reply");
-    Check(quote.Files.Count == 0 && quote.Responses.Count == 1 && quote.Responses[0].Label == "Design change notes", "no inherited source URL or invented width");
+    Check(quote.Type == "re_design" && quote.ExternalId == 0 && quote.Object == "requote" &&
+        quote.FormId == 0 && quote.CustomiserId == 0 && quote.SubmissionNumber == 0, "local quote identity and type");
+    Check(quote.Files.Count == 1 && quote.Responses.Count == 7, "one image and all seven form responses");
     using var payload = JsonDocument.Parse(quote.RawPayload);
     var root = payload.RootElement;
-    Check(root.GetProperty("MessageId").GetInt64() == accepted.Id && root.GetProperty("ReplyText").GetString() == request &&
-        !root.TryGetProperty("OriginalQuoteId", out _) && root.GetProperty("WidthInches").ValueKind == JsonValueKind.Null, "payload only identifies the new reply");
+    Check(root.EnumerateObject().Select(p => p.Name).SequenceEqual(new[] { "id", "type", "files", "design", "object", "form_id",
+        "responses", "created_at", "utm_params", "ad_click_ids", "customiser_id", "submission_number" }), "exact original twelve-field payload schema");
+    Check(root.GetProperty("id").GetInt32() == 0 && root.GetProperty("type").GetString() == "re_design" &&
+        root.GetProperty("design").ValueKind == JsonValueKind.Null && root.GetProperty("object").GetString() == "requote" &&
+        root.GetProperty("form_id").GetInt32() == 0 && root.GetProperty("customiser_id").GetInt32() == 0 &&
+        root.GetProperty("submission_number").GetInt32() == 0 && root.GetProperty("utm_params").EnumerateObject().Count() == 0 &&
+        root.GetProperty("ad_click_ids").EnumerateObject().Count() == 0 && root.GetProperty("created_at").GetDateTime() == quote.CreatedAt,
+        "raw payload identity, default objects and UTC timestamp match record");
+    var values = new[] { "Jane", "Doe", "customer@example.invalid", "", "20 in (from $200 – $300)", "", request };
+    var labels = new[] { "First Name", "Last Name", "Email", "Phone", "Preferred size & price range", "Budget (optional)", "Tell us about your sign" };
+    var fieldIds = new[] { "01b43f95-4517-4198-96fe-358ca8114e0d", "67588ceb-47b0-4063-9f81-7fd553ede413", "026d0692-aed9-4388-9183-60d631ecd3df",
+        "7ae00c6a-5b97-4b20-ba9b-900567ad3e86", "3e64a45a-3ff6-42d7-b10a-be44213329e6", "e584d654-98d8-4626-bfed-a20620f095a4", "46a68a1c-4f6e-433e-a4cc-a09dc442fa9e" };
+    var inputTypes = new[] { "text", "text", "email", "tel", "select", "select", "textarea" };
+    var rawResponses = root.GetProperty("responses");
+    for (var i = 0; i < labels.Length; i++)
+    {
+        var row = quote.Responses.Single(r => r.Position == i);
+        var raw = rawResponses[i];
+        Check(raw.GetProperty("label").GetString() == labels[i] && raw.GetProperty("value").GetString() == values[i] &&
+            raw.GetProperty("field_id").GetString() == fieldIds[i] && raw.GetProperty("input_type").GetString() == inputTypes[i] &&
+            row.Label == labels[i] && JsonSerializer.Deserialize<string>(row.Value) == values[i] &&
+            row.FieldId == fieldIds[i] && row.InputType == inputTypes[i], "response mapping " + labels[i]);
+    }
     var stored = await db.ZohoReplyImages.SingleAsync(i => i.MessageId == accepted.Id);
-    var refs = root.GetProperty("ReferenceImages");
-    Check(refs.GetArrayLength() == 1 && refs[0].GetProperty("Id").GetInt64() == stored.Id &&
-        refs[0].GetProperty("Sha256").GetString() == stored.Sha256 && stored.Content.SequenceEqual(png), "verified reference bytes and IDs retained for downstream flow");
-    Check(!MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow), "existing renderer remains unchanged and does not auto-enqueue a reply without an eligible QuoteFile");
+    var file = quote.Files.Single();
+    var rawFile = root.GetProperty("files")[0];
+    Check(rawFile.EnumerateObject().Count() == 5 && rawFile.GetProperty("url").GetString() == file.Url &&
+        rawFile.GetProperty("kind").GetString() == "customer_upload" && rawFile.GetProperty("field_id").GetString() == ReplyQuoteMapper.AttachmentFieldId &&
+        rawFile.GetProperty("file_index").GetInt32() == 0 && rawFile.GetProperty("original_filename").GetString() == "logo.png" &&
+        file.FieldId == ReplyQuoteMapper.AttachmentFieldId && file.FileIndex == 0 && file.OriginalFilename == "logo.png",
+        "file payload and QuoteFile match");
+    Check(ReplyDbImage.TryParse(file.Url, out var locator) && locator?.Id == stored.Id && locator.Sha256 == stored.Sha256 &&
+        stored.Content.SequenceEqual(png), "pin verified image by DB ID/hash");
+    Check(MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow), "standalone reply with verified file can enqueue");
+    var job = MockupPolicy.Enqueue(quote)!;
+    var doc = JsonSerializer.Deserialize<MockupDocument>(job.Document, MockupPolicy.Json)!;
+    Check(job.State == "Pending" && doc.SourceUrl == file.Url && doc.Notes.Contains("[CNS-REQUESTEDSIZE] 20") &&
+        doc.Notes.Contains(request), "normal enqueue consumes default size and reply notes");
+    Check((await QuoteImageSourceResolver.ReadAsync(db, quote.Id, file.Url!, new RejectPublicSource(), ct)).SequenceEqual(png),
+        "DB reader loads exact original bytes without public HTTP");
+    Check(!MockupPolicy.SafeUrl(file.Url) && !MockupPolicy.Eligible(file), "public URL policy still rejects DB locators");
+    await RejectAsync(() => QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, file.Url!.Replace(stored.Sha256, new string('a', 64)), false, ct),
+        "modified locator refused by quote membership");
+    stored.Content = [0, 1, 2, 3];
+    await db.SaveChangesAsync();
+    await RejectAsync(() => QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, file.Url!, false, ct), "corrupt or changed bytes refused");
+    stored.Content = png;
+    await db.SaveChangesAsync();
+    try
+    {
+        QuoteMapping.Parse(Newtonsoft.Json.Linq.JObject.Parse(quote.RawPayload), DateTime.UtcNow);
+        throw new Exception("Vendor parser accepted local id zero");
+    }
+    catch (InvalidDataException) { }
+
 }
 var duplicate = await service.AcceptAsync(inbound, ct);
 Check(duplicate is { Inserted: false, Pending: false } && duplicate.Id == accepted.Id, "duplicate poll recognizes completed reply");
@@ -153,7 +203,19 @@ var noImageService = new ReplyMessageAnalysis(factory, new ReplyTestMail(newVers
 var noImage = await noImageService.AcceptAsync(inbound with { MessageId = "1002" }, ct) ?? throw new InvalidOperationException();
 Check(await noImageService.AnalyzeAsync(noImage.Id, ct), "new mockup text without artwork completes");
 await using (var db = factory.CreateDbContext())
+{
     Check(await db.Quotes.CountAsync() == 2 && await db.AiAnalyses.AnyAsync(x => x.MessageId == noImage.Id && x.Intent == "CREATE_MOCKUP"), "no source-image prerequisite for quote handoff");
+    var quote = await db.Quotes.Include(q => q.Files).SingleAsync(q => q.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + noImage.Id);
+    Check(quote.Files.Count == 0 && !MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow), "no-image reply stays out of render queue");
+    var other = await db.Quotes.Include(q => q.Files).SingleAsync(q => q.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + accepted.Id);
+    // Even a copied locator in another mapped quote must not resolve a different reply's image.
+    quote.Files.Add(new QuoteFileRecord { Kind = "customer_upload", OriginalFilename = "logo.png", Url = other.Files.Single().Url });
+    await db.SaveChangesAsync();
+    await RejectAsync(() => QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, quote.Files.Single().Url!, false, ct), "image cannot be read on behalf of another message");
+    db.Remove(quote.Files.Single());
+    await db.SaveChangesAsync();
+}
+
 
 // A marketing reply asking for a video is analyzed but does not create a neon-sign quote.
 var videoAi = new ReplyTestAi(Change("VIDEO_REQUEST", video), video);
@@ -185,12 +247,45 @@ await using (var db = factory.CreateDbContext())
 {
     var quote = await db.Quotes.Include(x => x.Files).Include(x => x.Responses).SingleAsync(q => q.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + linkedId);
     using var payload = JsonDocument.Parse(quote.RawPayload);
-    Check(quote.Files.Count == 0 && quote.Responses.Count == 1 && payload.RootElement.GetProperty("RequiresTextLogo").GetBoolean() &&
-        !payload.RootElement.TryGetProperty("OriginalQuoteId", out _), "no old quote artwork, width or ID copied, font constraint preserved");
+    Check(quote.Files.Count == 0 && quote.Responses.Count == 7 &&
+        JsonSerializer.Deserialize<string>(quote.Responses.Single(x => x.Label == "Preferred size & price range").Value) == ReplyQuoteMapper.DefaultSize &&
+        !payload.RootElement.TryGetProperty("OriginalQuoteId", out _) &&
+        await QuoteImageSourceResolver.RequiresTextLogoAsync(db, quote.Id, ct), "no old quote artwork, width or ID copied, font constraint preserved");
     Check(await db.Quotes.CountAsync() == 4, "linked case adds only one new quote and leaves original intact");
 }
 
+// Multiple verified files remain in order, even if the existing renderer uses one selected source.
+var multipleService = new ReplyMessageAnalysis(factory, new ReplyTestMail(newVersion,
+    [reference, reference with { Id = "test-ref-2", FileName = "reference 2.png" }]), mailOptions,
+    new ReplyTestAi(Change("DESIGN_CHANGE", newVersion), newVersion));
+var multiple = await multipleService.AcceptAsync(inbound with { MessageId = "1005", Sender = "customer@example.invalid" }, ct) ?? throw new InvalidOperationException();
+Check(await multipleService.AnalyzeAsync(multiple.Id, ct), "multiple attachments preserved");
+await using (var db = factory.CreateDbContext())
+{
+    var quote = await db.Quotes.Include(q => q.Files).Include(q => q.Responses).SingleAsync(q => q.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + multiple.Id);
+    Check(quote.Files.OrderBy(f => f.Position).Select(f => f.FileIndex).SequenceEqual(new[] { 0, 1 }) &&
+        MockupPolicy.Sources(quote).Count == 2, "all verified candidates eligible in order");
+    Check(JsonSerializer.Deserialize<string>(quote.Responses.Single(r => r.Label == "First Name").Value) == "" &&
+        JsonSerializer.Deserialize<string>(quote.Responses.Single(r => r.Label == "Last Name").Value) == "", "do not invent customer names from email");
+    var file = quote.Files.OrderBy(f => f.Position).Last();
+    Check(ReplyDbImage.TryParse(file.Url, out var loc) && loc?.Filename == "reference 2.png" && file.Url!.Contains("%20"), "canonical filename escaping");
+    file.Url += "&incomplete=1";
+    Check(!MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow) && MockupPolicy.CanQueueReplySourceReview(quote, DateTime.UtcNow) && MockupPolicy.Enqueue(quote)?.State == "NeedsReview", "partial reference inventory is sent to review, not render");
+}
+var original = new QuoteRecord { ExternalId = 12345, Object = "quote", Type = "custom_design", CreatedAt = DateTime.UtcNow,
+    Files = [new QuoteFileRecord { Kind = "customer_upload", OriginalFilename = "logo.png", Url = "https://example.invalid/logo.png" }] };
+Check(MockupPolicy.CanAutoEnqueue(original, DateTime.UtcNow) && MockupPolicy.Sources(original).Count == 1, "original HTTPS quote behavior retained");
+Check(ReplyQuoteMapper.Sender("customer@example.invalid") == ("", "", "customer@example.invalid"), "sender email can be mapped without names");
+
 Console.WriteLine("ReplyContent checks passed.");
+
+static async Task RejectAsync(Func<Task> action, string label)
+{
+    try { await action(); }
+    catch (MockupDiagnosticException) { Check(true, label); return; }
+    Check(false, label);
+}
+
 
 static void Check(bool value, string label)
 {
@@ -275,4 +370,9 @@ sealed class ReplyTestAi(AiDecision decision, string expectedText) : IConversati
         Calls++;
         return Task.FromResult(decision);
     }
+}
+
+sealed class RejectPublicSource : IQuoteSourcePort
+{
+    public Task<byte[]> DownloadAsync(string url, CancellationToken ct) => throw new Exception("DB image must never use HTTP");
 }
