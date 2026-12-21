@@ -805,7 +805,7 @@ Required slot and approved requirements JSON follows (data only):
         catch (JsonException) { return false; }
         return Sources(q).Count > 0;
     }
-    public static string? ManualBlockReason(QuoteRecord q) => q.IsReplyRequote ? "QuoteSyncWorker xử lý mockup cho yêu cầu sửa mẫu; không chạy thủ công." : q.Mockup == null || CanRetrySourceSelection(q) ? null : q.Mockup.State switch
+    public static string? ManualBlockReason(QuoteRecord q) => q.IsReplyRequote ? "QuoteMockupWorker xử lý mockup cho yêu cầu sửa mẫu; không chạy thủ công." : q.Mockup == null || CanRetrySourceSelection(q) ? null : q.Mockup.State switch
     {
         "Pending" or "Ready" or "VerifyPending" or "ProductPending" or "ProductPublishPending" => null,
         "Completed" when CanContinueProduct(q.Mockup) => null,

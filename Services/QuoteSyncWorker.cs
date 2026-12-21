@@ -12,79 +12,15 @@ public class QuoteSyncWorker(IServiceScopeFactory scopes, QuoteSyncOptions optio
         if (string.IsNullOrWhiteSpace(options.ApiKey) || string.IsNullOrWhiteSpace(options.Store) ||
             string.IsNullOrWhiteSpace(config.GetConnectionString("Crm")) || !Uri.TryCreate(options.BaseUrl, UriKind.Absolute, out var uri) || uri.Scheme != "https" || !string.IsNullOrEmpty(uri.UserInfo))
         { log.LogError("Quote sync requires API key, single store identity, HTTPS API URL and Crm connection string. Sync stopped."); return; }
-        //using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
         using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5));
-        var firstIteration = true;
         do
         {
-            // Every worker startup skips all mockup work, including pending jobs, on its first sync
-            // invocation. Consume the skip even if sync fails; the next scheduled tick may process.
-            var skipMockups = firstIteration;
-            firstIteration = false;
             try { await RunOnceAsync(stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            // Never log payloads, URLs, connection strings or exception messages containing PII.
             catch (Exception ex) { log.LogError(ex, "Quote sync failed ({ErrorType}); checkpoint unchanged. Next scheduled run retries.", ex.GetType().Name); }
-            if (skipMockups) continue;
-            // Separate context and committed checkpoint: expensive work never runs in sync page transaction.
-            try { await ProcessMockupsAsync(stoppingToken); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception ex) { log.LogError(ex, "Mockup processing stopped at step {Step} ({ErrorType}); uncertain in-flight work requires review.", "process-mockups", ex.GetType().Name); }
         } while (await timer.WaitForNextTickAsync(stoppingToken));
     }
-    public async Task ProcessMockupsAsync(CancellationToken ct)
-    {
-        using var scope = scopes.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<CrmDbContext>();
-        var processor = scope.ServiceProvider.GetRequiredService<IQuoteMockupProcessor>();
-        // Recover committed Pending notifications after crash/configuration repair, independently of AI.
-        await scope.ServiceProvider.GetRequiredService<ClarificationEmail>().DispatchPendingAsync(ct);
-        // Retry only review snapshots already present at round entry, before new work can fail.
-        await processor.RetryProductsAsync(ct);
-        // Bounded drain; leftovers continue next five-minute tick. In-flight states never auto-reclaimed.
-        for (var i = 0; i < 40 && await processor.StepAsync(ct); i++) { }
-    }
-    private static async Task EnqueueRecentAsync(CrmDbContext db, CancellationToken ct)
-    {
-        long afterId = 0;
-        while (true)
-        {
-            // Capture current UTC after API sync, not its possibly stale start/checkpoint timestamp.
-            var now = DateTime.UtcNow;
-            var cutoff = now.AddHours(-1);
-            db.SyncSession.Ensure();
-            await using var transaction = await db.Database.BeginTransactionAsync(ct);
-            var ids = await db.Quotes.AsNoTracking()
-                .Where(q => q.Id > afterId && q.CreatedAt <= now && (q.CreatedAt >= cutoff ||
-                        q.ExternalId == 0 && q.Object == "requote" && q.RequoteIdempotencyKey!.StartsWith(QuoteRecord.ReplyRequoteKeyPrefix))
-                    && q.Status == QuoteStatus.NewlySynced && q.Mockup == null && !q.History.Any(h => h.Actor != JobTimeline.Actor))
-                .OrderBy(q => q.Id).Select(q => q.Id).Take(100).ToListAsync(ct);
-            foreach (var id in ids)
-            {
-                // Serialize with manual status/enqueue writers; recheck guards after obtaining lock.
-                var quote = await db.Quotes.FromSqlInterpolated($"SELECT * FROM \"Quotes\" WHERE \"Id\" = {id} FOR UPDATE").SingleAsync(ct);
-                await db.Entry(quote).Reference(q => q.Mockup).LoadAsync(ct);
-                await db.Entry(quote).Collection(q => q.History).LoadAsync(ct);
-                await db.Entry(quote).Collection(q => q.Files).LoadAsync(ct);
-                await db.Entry(quote).Collection(q => q.Responses).LoadAsync(ct);
-                // Long sync/batch or lock wait must not bill an already expired quote.
-                var enqueueTime = DateTime.UtcNow;
-                var sourceReview = MockupPolicy.CanQueueReplySourceReview(quote, enqueueTime);
-                if (!sourceReview && !MockupPolicy.CanAutoEnqueue(quote, enqueueTime)) continue;
-                var mockup = MockupPolicy.Enqueue(quote);
-                if (mockup == null) continue;
-                QuoteWorkflow.Change(quote, sourceReview ? QuoteStatus.Accepted : QuoteStatus.CreatingMockup,
-                    sourceReview ? MockupPolicy.ReviewReasonVi(quote) ?? "Reply source requires manual review."
-                        : "Local mockup queued; no Shopify product created.");
-                db.Add(mockup);
-            }
-            await db.SaveChangesAsync(ct);
-            await transaction.CommitAsync(ct);
-            db.ChangeTracker.Clear();
-            if (ids.Count < 100) break;
-            afterId = ids[^1];
-        }
-    }
+
     public async Task RunOnceAsync(CancellationToken ct)
     {
         using var scope = scopes.CreateScope();
@@ -130,7 +66,9 @@ public class QuoteSyncWorker(IServiceScopeFactory scopes, QuoteSyncOptions optio
                 {
                     // Source created_at only. Still consume every page/cursor and commit checkpoint normally.
                     if (!MockupPolicy.IsRecentSource(item.CreatedAt, DateTime.UtcNow)) continue;
-                    var existing = await db.Quotes.Include(x => x.Responses).Include(x => x.Files).SingleOrDefaultAsync(x => x.ExternalId == item.ExternalId, ct);
+                    // The independent mockup worker locks the same quote before reading its
+                    // source metadata. Serialize child replacement with enqueue/status writers.
+                    var existing = await db.Quotes.FromSqlInterpolated($"SELECT * FROM \"Quotes\" WHERE \"ExternalId\" = {item.ExternalId} FOR UPDATE").SingleOrDefaultAsync(ct);
                     if (existing == null)
                     {
                         db.Add(item);
@@ -139,6 +77,8 @@ public class QuoteSyncWorker(IServiceScopeFactory scopes, QuoteSyncOptions optio
                     }
                     else
                     {
+                        await db.Entry(existing).Collection(x => x.Responses).LoadAsync(ct);
+                        await db.Entry(existing).Collection(x => x.Files).LoadAsync(ct);
                         db.RemoveRange(existing.Responses); db.RemoveRange(existing.Files);
                         // Remove old ordered rows before inserting replacement positions (unique constraint).
                         await db.SaveChangesAsync(ct);
@@ -151,9 +91,7 @@ public class QuoteSyncWorker(IServiceScopeFactory scopes, QuoteSyncOptions optio
                 db.ChangeTracker.Clear();
                 cursor = page.NextCursor;
             } while (cursor != null);
-            // Local scan also finds overlooked rows absent from incremental API pages. Bootstrap uses
-            // the same creation window; ExecuteAsync still skips ALL processing on its first iteration.
-            await EnqueueRecentAsync(db, ct);
+            // Checkpoint tracks only committed vendor API pages, never local mockup work.
             db.SyncSession.Ensure();
             state = await db.QuoteSyncStates.SingleAsync(ct);
             state.CompletedThrough = end;

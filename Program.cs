@@ -99,6 +99,8 @@ try
     builder.Services.AddScoped<ZohoReplyReadbackService>();
     builder.Services.AddHttpClient<SignCustomiserApi>(client => client.Timeout = TimeSpan.FromSeconds(60));
     builder.Services.AddHostedService<QuoteSyncWorker>();
+    builder.Services.AddSingleton(builder.Configuration.GetSection("QuoteMockupWorker").Get<QuoteMockupWorkerOptions>() ?? new());
+    builder.Services.AddHostedService<QuoteMockupWorker>();
 
     var app = builder.Build();
 
