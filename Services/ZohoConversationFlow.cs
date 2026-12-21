@@ -149,7 +149,7 @@ public sealed class CustomAiClient(HttpClient http, CustomAiOptions options, ILo
         "DESIGN_CHANGE" or "COLOR_CHANGE" or "LOGO_CHANGE" or "SIZE_CHANGE" or
         "PRICE_INQUIRY" or "PRICE_NEGOTIATION" or "TECHNICAL_INQUIRY" or
         "DESIGN_CLARIFICATION" or "SHIPPING_INQUIRY" or "GENERAL_INQUIRY" or
-        "PURCHASE_CONFIRMATION" or "REJECTION" or "NOT_INTERESTED" or "UNCLEAR" or
+        "PURCHASE_CONFIRMATION" or "REJECTION" or "NOT_INTERESTED" or "VIDEO_REQUEST" or "UNCLEAR" or
         "create_mockup" or "modify_mockup" or "approve" or "question" or "no_action" or "unclear" or "stop";
 }
 

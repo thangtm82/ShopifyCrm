@@ -3,6 +3,8 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.EntityFrameworkCore;
+using ShopifyCrm.Models;
 using ShopifyCrm.Services;
 
 const string request = "Hãy tạo một phiên bản mới với ánh sáng neon mát dịu hơn";
@@ -73,34 +75,120 @@ Check(ReplyMockupPolicy.SelectReferenceImages(ReplyContentExtractor.ExtractLates
 // AI-provided paths/IDs and the presence of reference images are deliberately irrelevant.
 AiDecision Change(string intent, string text, string refs = "[]") => new(intent, .98m, text, text, refs, false, "test");
 var colorDecision = Change("COLOR_CHANGE", request, """["https://example.invalid/untrusted-ai-path"]""");
-Check(ReplyMessageAnalysis.Classify(request, colorDecision, "custom").Changes is not null, "lighting request creates mockup regardless of AI reference data");
-Check(ReplyMessageAnalysis.Classify(request, colorDecision with { ImageReferences = "[]" }, "custom").Changes is not null, "lighting request does not require any reference IDs");
+Check(ReplyMessageAnalysis.Classify(request, colorDecision).Changes is not null, "lighting request creates mockup regardless of AI reference data");
+Check(ReplyMessageAnalysis.Classify(request, colorDecision with { ImageReferences = "[]" }).Changes is not null, "lighting request does not require any reference IDs");
 const string newVersion = "Please make a new mockup with a new design.";
-Check(ReplyMessageAnalysis.Classify(newVersion, Change("DESIGN_CHANGE", newVersion), "custom").Changes is not null, "new design wording is not replacement");
+Check(ReplyMessageAnalysis.Classify(newVersion, Change("DESIGN_CHANGE", newVersion)).Changes is not null, "new design wording is not replacement");
 const string font = "Hãy thay đổi font chữ logo.";
-Check(ReplyMessageAnalysis.Classify(font, Change("DESIGN_CHANGE", font), "text").Changes is not null, "text logo font change");
-Check(ReplyMessageAnalysis.Classify(font, Change("DESIGN_CHANGE", font), "custom").Reason == "reply_font_requires_text_logo", "custom logo font change requires review");
-Check(ReplyMessageAnalysis.Classify(font, Change("DESIGN_CHANGE", font), null).Review, "unknown original logo type requires review");
+var fontResult = ReplyMessageAnalysis.Classify(font, Change("DESIGN_CHANGE", font));
+Check(fontResult.Changes is not null && fontResult.RequiresTextLogo, "font request is actionable without original quote; logo type is a downstream constraint");
+Check(ReplyMessageAnalysis.Classify(font, Change("DESIGN_CHANGE", font) with { NeedsHumanReview = true }).Review, "explicit AI review requirement remains");
 const string fontSize = "Change font to a smaller cursive typeface.";
-Check(ReplyMessageAnalysis.Classify(fontSize, Change("DESIGN_CHANGE", fontSize), "text").Changes is not null, "font size wording is not a sign width change");
+Check(ReplyMessageAnalysis.Classify(fontSize, Change("DESIGN_CHANGE", fontSize)).Changes is not null, "font size wording is not a sign width change");
 const string softGlow = "Please make the glow smaller and softer.";
-Check(ReplyMessageAnalysis.Classify(softGlow, Change("COLOR_CHANGE", softGlow), "custom").Changes is not null, "smaller glow is not a size change");
+Check(ReplyMessageAnalysis.Classify(softGlow, Change("COLOR_CHANGE", softGlow)).Changes is not null, "smaller glow is not a size change");
 const string replace = "Replace the existing logo with the attached logo.";
-Check(ReplyMessageAnalysis.Classify(replace, Change("LOGO_CHANGE", replace), "text").Reason == "replacement_artwork_review", "explicit logo replacement remains manual");
-Check(ReplyMessageAnalysis.Classify("How much does it cost?", Change("PRICE_INQUIRY", "How much does it cost?"), "text").Changes is null, "attachment does not turn price inquiry into revision");
-Check(ReplyMessageAnalysis.Classify("See attachment", Change("UNCLEAR", "See attachment"), "text").Changes is null, "attachment alone cannot create");
+Check(ReplyMessageAnalysis.Classify(replace, Change("LOGO_CHANGE", replace)).Reason == "replacement_artwork_review", "explicit logo replacement remains manual");
+Check(ReplyMessageAnalysis.Classify("How much does it cost?", Change("PRICE_INQUIRY", "How much does it cost?")).Changes is null, "attachment does not turn price inquiry into revision");
+Check(ReplyMessageAnalysis.Classify("See attachment", Change("UNCLEAR", "See attachment")).Changes is null, "attachment alone cannot create");
 const string matchRef = "Change the color like the attached image.";
-Check(ReplyMessageAnalysis.Classify(matchRef, Change("COLOR_CHANGE", matchRef), "custom").Changes is not null, "explicit reference-driven color change is actionable from text alone");
+Check(ReplyMessageAnalysis.Classify(matchRef, Change("COLOR_CHANGE", matchRef)).Changes is not null, "explicit reference-driven color change is actionable from text alone");
 const string size = "Change the size to 25 in.";
-Check(ReplyMessageAnalysis.Classify(size, Change("SIZE_CHANGE", size), "text").Width == 25, "text catalog size");
-Check(ReplyMessageAnalysis.Classify(size, Change("SIZE_CHANGE", size), "custom").Review, "invalid custom catalog size");
-Check(ReplyMessageAnalysis.Classify(request, colorDecision with { Confidence = .8m }, "text").Review, "confidence guard remains");
+Check(ReplyMessageAnalysis.Classify(size, Change("SIZE_CHANGE", size)).Width == 25, "accept width offered by either catalog before logo type is known");
+const string badSize = "Change the size to 999 in.";
+Check(ReplyMessageAnalysis.Classify(badSize, Change("SIZE_CHANGE", badSize)).Review, "unsupported width requires review");
+Check(ReplyMessageAnalysis.Classify(request, colorDecision with { Confidence = .8m }).Review, "confidence guard remains");
+const string video = "Can you create a promotional video for me?";
+Check(ReplyMessageAnalysis.Classify(video, Change("VIDEO_REQUEST", video)) is { Changes: null, Review: false, Reason: "video_request" }, "video-only intent does not create neon mockup");
+Check(IntentDecisionEngine.DecideReply("DESIGN_CHANGE").CreateMockup, "reply decision has no quote prerequisite");
+Check(!IntentDecisionEngine.Decide("DESIGN_CHANGE", false).CreateMockup, "legacy quote-dependent decision unchanged");
 
 var pinnedReferences = new[] { new ReplyReferenceImage(17, new string('a', 64)), new ReplyReferenceImage(18, new string('b', 64)) };
 Check(ReplyMockupPolicy.ValidReferences(pinnedReferences), "validated reference IDs and hashes are handoff metadata");
 Check(!ReplyMockupPolicy.ValidReferences([pinnedReferences[0], pinnedReferences[0]]), "duplicate reference IDs rejected");
-Check(ReplyMockupPolicy.OriginalLogoType("""{"plan":{"logoType":"text"}}""") == "text", "read stored original logo type");
-Check(ReplyMockupPolicy.OriginalSelectedSize("""{"plan":{"logoType":"text","size":25}}""", "text") == 25, "preserve original text-logo size");
+
+// Exercise the production AcceptAsync -> AnalyzeAsync -> FinishAsync path with a standalone
+// marketing-email reply. A mock AI returns fixed decisions; no external calls or renderer run.
+var factory = new ReplyTestDbFactory();
+var ct = CancellationToken.None;
+var mailOptions = new ZohoMailOptions { AccountId = "1", FolderId = "2" };
+var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jU7sAAAAASUVORK5CYII=");
+var reference = new ZohoReplyImagePayload("attachment", "test-logo", null, "logo.png", "image/png", png);
+var inbound = new ZohoInboundEnvelope("1001", null, null, null, "search summary must not be analyzed", [],
+    Subject: "Re: Marketing campaign", Sender: "customer@example.invalid", ProviderReceivedAt: DateTime.UtcNow.AddMinutes(-1), FolderId: "2");
+var fakeAi = new ReplyTestAi(colorDecision, request);
+var service = new ReplyMessageAnalysis(factory, new ReplyTestMail(plainReply, [reference]), mailOptions, fakeAi);
+var accepted = await service.AcceptAsync(inbound, ct) ?? throw new InvalidOperationException("Standalone reply was not accepted");
+Check(accepted.Inserted && accepted.Pending, "accept reply with no QuoteRecordId");
+Check(await service.AnalyzeAsync(accepted.Id, ct), "complete standalone mockup request");
+Check(fakeAi.Calls == 1, "AI called for standalone reply");
+await using (var db = factory.CreateDbContext())
+{
+    var message = await db.ZohoConversationMessages.Include(x => x.Conversation).SingleAsync(x => x.Id == accepted.Id);
+    Check(message.Conversation.QuoteRecordId is null && message.State == InboundMessageState.ReplyAnalysisCompleted, "conversation remains independent of any quote");
+    var analysis = await db.AiAnalyses.SingleAsync(x => x.MessageId == accepted.Id);
+    Check(analysis.Intent == "CREATE_MOCKUP" && analysis.AnalyzedContent == request && !analysis.NeedsHumanReview, "persist positive text-only decision");
+    var quote = await db.Quotes.Include(x => x.Files).Include(x => x.Responses).SingleAsync();
+    Check(quote.IsReplyRequote && quote.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + accepted.Id &&
+        quote.Status == QuoteStatus.NewlySynced, "create one new quote keyed by the reply");
+    Check(quote.Files.Count == 0 && quote.Responses.Count == 1 && quote.Responses[0].Label == "Design change notes", "no inherited source URL or invented width");
+    using var payload = JsonDocument.Parse(quote.RawPayload);
+    var root = payload.RootElement;
+    Check(root.GetProperty("MessageId").GetInt64() == accepted.Id && root.GetProperty("ReplyText").GetString() == request &&
+        !root.TryGetProperty("OriginalQuoteId", out _) && root.GetProperty("WidthInches").ValueKind == JsonValueKind.Null, "payload only identifies the new reply");
+    var stored = await db.ZohoReplyImages.SingleAsync(i => i.MessageId == accepted.Id);
+    var refs = root.GetProperty("ReferenceImages");
+    Check(refs.GetArrayLength() == 1 && refs[0].GetProperty("Id").GetInt64() == stored.Id &&
+        refs[0].GetProperty("Sha256").GetString() == stored.Sha256 && stored.Content.SequenceEqual(png), "verified reference bytes and IDs retained for downstream flow");
+    Check(!MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow), "existing renderer remains unchanged and does not auto-enqueue a reply without an eligible QuoteFile");
+}
+var duplicate = await service.AcceptAsync(inbound, ct);
+Check(duplicate is { Inserted: false, Pending: false } && duplicate.Id == accepted.Id, "duplicate poll recognizes completed reply");
+Check(await service.AnalyzeAsync(accepted.Id, ct) && fakeAi.Calls == 1, "completed reply is not reanalyzed");
+await using (var db = factory.CreateDbContext())
+    Check(await db.Quotes.CountAsync() == 1 && await db.AiAnalyses.CountAsync() == 1, "duplicate poll cannot create another quote");
+
+// No attachments and no source quote still permit a new mockup request from text.
+var noImageService = new ReplyMessageAnalysis(factory, new ReplyTestMail(newVersion, []), mailOptions, new ReplyTestAi(Change("DESIGN_CHANGE", newVersion), newVersion));
+var noImage = await noImageService.AcceptAsync(inbound with { MessageId = "1002" }, ct) ?? throw new InvalidOperationException();
+Check(await noImageService.AnalyzeAsync(noImage.Id, ct), "new mockup text without artwork completes");
+await using (var db = factory.CreateDbContext())
+    Check(await db.Quotes.CountAsync() == 2 && await db.AiAnalyses.AnyAsync(x => x.MessageId == noImage.Id && x.Intent == "CREATE_MOCKUP"), "no source-image prerequisite for quote handoff");
+
+// A marketing reply asking for a video is analyzed but does not create a neon-sign quote.
+var videoAi = new ReplyTestAi(Change("VIDEO_REQUEST", video), video);
+var videoService = new ReplyMessageAnalysis(factory, new ReplyTestMail(video, []), mailOptions, videoAi);
+var videoAccepted = await videoService.AcceptAsync(inbound with { MessageId = "1003" }, ct) ?? throw new InvalidOperationException();
+Check(await videoService.AnalyzeAsync(videoAccepted.Id, ct) && videoAi.Calls == 1, "analyze video-only reply without quote");
+await using (var db = factory.CreateDbContext())
+{
+    Check(await db.Quotes.CountAsync() == 2, "video-only reply creates no quote");
+    Check(await db.AiAnalyses.AnyAsync(x => x.MessageId == videoAccepted.Id && x.Intent == "KEEP_UNCHANGED" && x.Reason == "video_request"), "persist video-only negative mockup decision");
+}
+
+// Even when a conversation already points to a quote, do not inherit its fields or artwork.
+long linkedId;
+await using (var db = factory.CreateDbContext())
+{
+    var oldQuote = new QuoteRecord { ExternalId = 123, Files = [new QuoteFileRecord { Url = "https://example.invalid/old.png" }],
+        Responses = [new QuoteResponseRecord { Label = "Preferred width", Value = "\"40 in\"" }] };
+    var linked = new ZohoConversationMessage { IsInbound = true, ZohoMessageId = "1004", FolderId = "2",
+        ReceivedAt = DateTime.UtcNow.AddMinutes(-1), State = InboundMessageState.ReplyAnalysisPending,
+        Conversation = new ZohoConversation { ThreadId = "linked-test", Quote = oldQuote } };
+    db.ZohoConversationMessages.Add(linked);
+    await db.SaveChangesAsync();
+    linkedId = linked.Id;
+}
+var linkedService = new ReplyMessageAnalysis(factory, new ReplyTestMail(font, []), mailOptions, new ReplyTestAi(Change("DESIGN_CHANGE", font), font));
+Check(await linkedService.AnalyzeAsync(linkedId, ct), "linked conversation uses the same standalone reply path");
+await using (var db = factory.CreateDbContext())
+{
+    var quote = await db.Quotes.Include(x => x.Files).Include(x => x.Responses).SingleAsync(q => q.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + linkedId);
+    using var payload = JsonDocument.Parse(quote.RawPayload);
+    Check(quote.Files.Count == 0 && quote.Responses.Count == 1 && payload.RootElement.GetProperty("RequiresTextLogo").GetBoolean() &&
+        !payload.RootElement.TryGetProperty("OriginalQuoteId", out _), "no old quote artwork, width or ID copied, font constraint preserved");
+    Check(await db.Quotes.CountAsync() == 4, "linked case adds only one new quote and leaves original intact");
+}
 
 Console.WriteLine("ReplyContent checks passed.");
 
@@ -156,4 +244,35 @@ sealed class FakeZohoHandler(InventoryItem[] inlineItems, InventoryItem[] attach
     {
         Content = new StringContent(JsonSerializer.Serialize(data), Encoding.UTF8, "application/json")
     };
+}
+
+sealed class ReplyTestDbFactory : IDbContextFactory<CrmDbContext>
+{
+    private readonly DbContextOptions<CrmDbContext> options = new DbContextOptionsBuilder<CrmDbContext>()
+        .UseInMemoryDatabase(Guid.NewGuid().ToString(), new Microsoft.EntityFrameworkCore.Storage.InMemoryDatabaseRoot()).Options;
+    public CrmDbContext CreateDbContext() => new(options);
+}
+
+sealed class ReplyTestMail(string body, IReadOnlyList<ZohoReplyImagePayload> images) : IZohoReadClient
+{
+    public Task<ZohoMailContentResult> GetVerifiedReplyContentAsync(string folderId, string messageId, CancellationToken ct)
+        => Task.FromResult(new ZohoMailContentResult(true, body));
+    public Task<ZohoReplyImagesResult> GetVerifiedReplyImagesAsync(string accountId, string folderId, string messageId, string fullBody, CancellationToken ct)
+        => Task.FromResult(new ZohoReplyImagesResult(images));
+    public Task<IReadOnlyList<ZohoInboundEnvelope>> ReadAsync(ZohoPollingOptions options, CancellationToken ct) => throw new NotSupportedException();
+    public Task<Stream> DownloadAttachmentAsync(string id, CancellationToken ct) => throw new NotSupportedException();
+    public Task<ZohoMailResult> ReplyAsync(string messageId, string subject, string body, CancellationToken ct) => throw new NotSupportedException();
+}
+
+sealed class ReplyTestAi(AiDecision decision, string expectedText) : IConversationAi
+{
+    public int Calls { get; private set; }
+    public Task<AiDecision> AnalyzeAsync(string summary, IReadOnlyList<string> turns, string product, IReadOnlyList<string> attachmentReferences, CancellationToken ct)
+    {
+        if (!turns.Last().EndsWith("body=" + expectedText, StringComparison.Ordinal) ||
+            product.Contains("Existing quote ID", StringComparison.OrdinalIgnoreCase) || attachmentReferences.Count != 0)
+            throw new Exception("AI must receive only the current reply text for intent and no original quote or attachments");
+        Calls++;
+        return Task.FromResult(decision);
+    }
 }
