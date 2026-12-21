@@ -32,17 +32,29 @@ namespace ShopifyCrm.Services
         public Task<string> ClassifyLogoAsync(string prompt, string imageUrl, CancellationToken ct)
             => GetChatContentAsync(prompt, imageUrl, ct);
 
-        private async Task<string> GetChatContentAsync(string prompt, string imageUrl, CancellationToken cancellationToken)
+        // Source selection belongs to the mockup pipeline, not reply intent analysis.
+        public Task<string> SelectSourceAsync(string prompt, IReadOnlyList<string> imageUrls, CancellationToken ct)
         {
-            ValidateInput(prompt, imageUrl);
+            if (imageUrls.Count is < 2 or > MockupPolicy.MaxSources)
+                throw new ArgumentOutOfRangeException(nameof(imageUrls));
+            return GetChatContentAsync(prompt, imageUrls, ct);
+        }
+
+        private Task<string> GetChatContentAsync(string prompt, string imageUrl, CancellationToken cancellationToken)
+            => GetChatContentAsync(prompt, new[] { imageUrl }, cancellationToken);
+
+        private async Task<string> GetChatContentAsync(string prompt, IReadOnlyList<string> imageUrls, CancellationToken cancellationToken)
+        {
+            var content = new List<object> { new { type = "text", text = prompt } };
+            foreach (var imageUrl in imageUrls)
+            {
+                ValidateInput(prompt, imageUrl);
+                content.Add(new { type = "image_url", image_url = new { url = imageUrl, detail = "high" } });
+            }
             using var request = CreateRequest("v1/chat/completions", new
             {
                 model = openAIOptions.Model,
-                messages = new[] { new { role = "user", content = new object[]
-                {
-                    new { type = "text", text = prompt },
-                    new { type = "image_url", image_url = new { url = imageUrl, detail = "high" } }
-                } } },
+                messages = new[] { new { role = "user", content = content.ToArray() } },
                 stream = false
             });
             using var response = await client.SendAsync(request, cancellationToken);

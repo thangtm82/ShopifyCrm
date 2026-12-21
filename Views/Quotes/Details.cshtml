@@ -57,7 +57,9 @@
                 }
                 @foreach (var file in Model.Files.OrderBy(x => x.Position).ThenBy(x => x.Id))
                 {
-                    var url = FileUrl(file.Url);
+                    var url = ShopifyCrm.Services.ReplyDbImage.IsMappedQuote(Model) && ShopifyCrm.Services.ReplyDbImage.Eligible(file)
+                        ? Url.Action("ReplyImage", "Quotes", new { id = Model.Id, fileId = file.Id })
+                        : FileUrl(file.Url);
                     <tr>
                         <td><div class="d-flex align-items-start gap-3">
                             <svg class="quote-file-icon text-secondary flex-shrink-0" width="28" height="32" viewBox="0 0 24 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 1h10l6 6v20H4z"/><path d="M14 1v7h6M8 14h8M8 19h8"/></svg>
@@ -68,7 +70,7 @@
                             }
                             else
                             {
-                                <span class="text-muted small">Không có liên kết HTTPS hợp lệ.</span>
+                                <span class="text-muted small">Không có nguồn ảnh hợp lệ.</span>
                             }
                             </div>
                         </div></td>

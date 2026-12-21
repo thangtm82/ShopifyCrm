@@ -24,12 +24,26 @@ public static class QuoteMapping
     }
     static JArray Array(JObject o, string key) => o[key] as JArray ?? throw new InvalidDataException($"Missing or invalid {key}.");
     static string? Json(JObject o, string key) => o[key]?.ToString(Formatting.None);
-    public static QuoteRecord Parse(JObject o, DateTime now)
+    public static QuoteRecord Parse(JObject o, DateTime now) => ParseCore(o, now, false);
+
+    // Only the locally constructed reply mapping may use ExternalId=0. Vendor sync remains strict.
+    internal static QuoteRecord ParseReply(JObject o, DateTime now, string key)
+    {
+        if (Number(o, "id") != 0 || Text(o, "type") != "re_design" || Text(o, "object") != "requote" ||
+            Number(o, "form_id") != 0 || Number(o, "customiser_id") != 0 || Number(o, "submission_number") != 0 ||
+            !ReplyDbImage.TryMessageId(key, out _))
+            throw new InvalidDataException("Invalid local reply quote identity.");
+        var quote = ParseCore(o, now, true);
+        quote.RequoteIdempotencyKey = key;
+        return quote;
+    }
+
+    private static QuoteRecord ParseCore(JObject o, DateTime now, bool localReply)
     {
         var id = Number(o, "id");
         var created = Text(o, "created_at");
         // Reject ambiguous timezone rather than interpreting API data in host local time.
-        if (id <= 0 || created == null || !System.Text.RegularExpressions.Regex.IsMatch(created, @"(Z|[+-]\d{2}:\d{2})$") ||
+        if ((localReply ? id != 0 : id <= 0) || created == null || !System.Text.RegularExpressions.Regex.IsMatch(created, @"(Z|[+-]\d{2}:\d{2})$") ||
             !DateTimeOffset.TryParse(created, CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
             throw new InvalidDataException("Invalid quote identity/timestamp.");
         var q = new QuoteRecord { ExternalId = id, Object = Text(o, "object"), Type = Text(o, "type"),

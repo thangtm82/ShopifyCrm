@@ -139,6 +139,25 @@ public class QuotesController(CrmDbContext db, IConfiguration config, IQuoteMock
         ViewBag.ProductionFlowTelemetry = ProductionFlowTelemetryPanel.Readback(quote, telemetryStage, telemetryOutcome);
         return View(quote);
     }
+    // Same opt-in, direct-loopback access gate as every Quotes action. Never expose
+    // a general image-ID endpoint or return customer-supplied HTML/SVG.
+    [HttpGet]
+    public async Task<IActionResult> ReplyImage(long id, long fileId, CancellationToken ct)
+    {
+        if (id <= 0 || fileId <= 0) return NotFound();
+        var quote = await db.Quotes.AsNoTracking().Include(q => q.Files).SingleOrDefaultAsync(q => q.Id == id, ct);
+        var file = quote?.Files.SingleOrDefault(f => f.Id == fileId);
+        if (quote == null || !ReplyDbImage.IsMappedQuote(quote) || file == null || !ReplyDbImage.Eligible(file))
+            return NotFound();
+        try
+        {
+            var image = await QuoteImageSourceResolver.ReadReplyAsync(db, id, file.Url!, displayOnly: true, ct: ct);
+            Response.Headers["X-Content-Type-Options"] = "nosniff";
+            return File(image.Bytes, image.ContentType);
+        }
+        catch (MockupDiagnosticException) { return NotFound(); }
+    }
+
     [HttpGet]
     public async Task<IActionResult> MockupImage(long id, string key, CancellationToken ct)
     {

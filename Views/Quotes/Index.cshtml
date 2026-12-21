@@ -57,7 +57,9 @@ else
                         @foreach (var file in q.Files.OrderBy(x => x.Position).ThenBy(x => x.Id))
                         {
                             var filename = string.IsNullOrWhiteSpace(file.OriginalFilename) ? "(không có tên)" : file.OriginalFilename.Trim();
-                            var imageUrl = QuoteListDisplay.ImageUrl(file);
+                            var imageUrl = ShopifyCrm.Services.ReplyDbImage.IsMappedQuote(q) && ShopifyCrm.Services.ReplyDbImage.Eligible(file)
+                                ? Url.Action("ReplyImage", "Quotes", new { id = q.Id, fileId = file.Id })
+                                : QuoteListDisplay.ImageUrl(file);
                             <figure class="quote-attachment">
                                 @if (imageUrl != null)
                                 {

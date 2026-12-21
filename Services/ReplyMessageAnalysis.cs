@@ -221,8 +221,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
                 await db.MockupRevisions.AnyAsync(r => r.SourceMessageId == message.Id, ct))
                 result = result with { Reason = "requote_already_exists" };
             else
-                db.Quotes.Add(BuildQuote(message, key, changes, result.Width, result.RequiresTextLogo,
-                    Bound(result.Decision?.CustomerRequest), analyzedContent ?? "", references ?? [], referenceImagesIncomplete));
+                db.Quotes.Add(await ReplyQuoteMapper.BuildAsync(db, message, key, changes, references ?? [], referenceImagesIncomplete, ct));
         }
         if (analysis is null) db.AiAnalyses.Add(analysis = new AiAnalysis { MessageId = message.Id });
         analysis.Intent = result.Changes is not null ? "CREATE_MOCKUP" : "KEEP_UNCHANGED";
@@ -230,7 +229,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         analysis.NeedsHumanReview = result.Review;
         analysis.Confidence = Math.Clamp(result.Decision?.Confidence ?? 0m, 0m, 1m);
         analysis.CustomerRequest = Bound(result.Decision?.CustomerRequest);
-        analysis.RequestedChanges = Bound(result.Decision?.RequestedChanges);
+        analysis.RequestedChanges = result.Changes ?? Bound(result.Decision?.RequestedChanges);
         analysis.ImageReferences = JsonSerializer.Serialize((references ?? []).Select(i => i.Id.ToString(CultureInfo.InvariantCulture)).ToArray()); // Never AI paths/URLs.
         analysis.AnalyzedContent = result.Decision is not null ? analyzedContent : null;
         analysis.CreatedAt = DateTime.UtcNow;
@@ -244,27 +243,6 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
     {
         var source = JsonSerializer.Serialize(new { sourceMessageId = providerId });
         return db.Quotes.AnyAsync(q => q.ExternalId == 0 && q.Object == "requote" && EF.Functions.JsonContains(q.RawPayload, source), ct);
-    }
-
-    // Persist a new work item from the reply only. Do not copy artwork or defaults from an older quote.
-    // Reference IDs point to verified bytes in ZohoReplyImages; they are not externally hosted QuoteFile URLs.
-    private static QuoteRecord BuildQuote(ZohoConversationMessage message, string key, string changes, int? requestedWidth,
-        bool requiresTextLogo, string customerRequest, string replyText, ReplyReferenceImage[] references, bool referenceImagesIncomplete)
-    {
-        var now = DateTime.UtcNow;
-        var quote = new QuoteRecord
-        {
-            ExternalId = 0, Object = "requote", Type = "custom_design", SubmissionNumber = 0, CustomiserId = 0, FormId = 0,
-            Status = QuoteStatus.NewlySynced, CreatedAt = now, FirstSyncedAt = now, LastSyncedAt = now, RequoteIdempotencyKey = key,
-            RawPayload = JsonSerializer.Serialize(new { Source = "ZohoReply", MessageId = message.Id,
-                sourceMessageId = message.ZohoMessageId, ConversationId = message.ConversationId, message.Subject, message.Sender,
-                CustomerRequest = customerRequest, ReplyText = replyText, RequestedChanges = changes, WidthInches = requestedWidth,
-                RequiresTextLogo = requiresTextLogo, ReferenceImages = references, ReferenceImagesIncomplete = referenceImagesIncomplete }),
-            Responses = [new QuoteResponseRecord { Label = "Design change notes", Value = JsonSerializer.Serialize(changes) }]
-        };
-        if (requestedWidth is int width)
-            quote.Responses.Add(new QuoteResponseRecord { Position = 1, Label = "Preferred width", Value = JsonSerializer.Serialize($"{width} in") });
-        return quote;
     }
 
     private static bool UniqueConflict(DbUpdateException e) => e.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation };
