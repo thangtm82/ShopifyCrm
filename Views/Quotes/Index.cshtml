@@ -74,11 +74,15 @@ else
                 <td class="text-nowrap">@Html.DisplayFor(_ => q.Status)</td>
                 <td>
                     <a class="btn btn-outline-primary btn-sm text-nowrap" asp-action="Details" asp-route-id="@q.Id" asp-route-page="@(page)" asp-route-filterStatus="@status" aria-label="Xem chi tiết báo giá @q.ExternalId">Xem chi tiết</a>
-                    @{ var blockReason = ShopifyCrm.Services.MockupPolicy.ManualBlockReason(q); }
+                    @{
+                        var blockReason = ShopifyCrm.Services.MockupPolicy.ManualBlockReason(q);
+                        var continueProduct = q.Mockup != null && ShopifyCrm.Services.MockupPolicy.CanContinueProduct(q.Mockup, q.IsReplyRequote);
+                        var actionLabel = continueProduct ? "Tiếp tục tạo Shopify Product" : "Tạo mockup + Shopify ACTIVE / Online Store";
+                    }
                     <form asp-action="CreateMockup" asp-route-id="@q.Id" asp-route-page="@(page)" asp-route-filterStatus="@status" method="post" asp-antiforgery="true" class="mt-2">
-                        <button type="submit" class="btn btn-primary btn-sm text-nowrap" disabled="@(blockReason != null)" aria-label="Tạo mockup + Shopify ACTIVE / Online Store cho báo giá @q.ExternalId" aria-describedby="mockup-state-@q.Id">Tạo mockup + Shopify ACTIVE / Online Store</button>
+                        <button type="submit" class="btn btn-primary btn-sm text-nowrap" disabled="@(blockReason != null)" aria-label="@actionLabel" aria-describedby="mockup-state-@q.Id">@actionLabel</button>
                     </form>
-                    <p id="mockup-state-@q.Id" class="small text-muted mb-0 mt-1">@(blockReason ?? "Xử lý ngay; chờ vài phút, có thể tính phí AI.")</p>
+                    <p id="mockup-state-@q.Id" class="small text-muted mb-0 mt-1">@(blockReason ?? (continueProduct ? "Dùng ảnh đã lưu; có thể tính phí kiểm tra/sửa mô tả, không render lại." : "Xử lý ngay; chờ vài phút, có thể tính phí AI."))</p>
                 </td>
             </tr>
         }

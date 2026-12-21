@@ -208,6 +208,8 @@ try
     await CheckState(vendorId, QuoteStatus.NewlySynced, null);
     await worker.EnqueueRecentAsync(CancellationToken.None);
     await CheckState(vendorId, QuoteStatus.CreatingMockup, "Pending");
+    await using (var scope = scopes.CreateAsyncScope())
+        await CheckReplyProductsAsync(scope.ServiceProvider.GetRequiredService<CrmDbContext>(), config);
     Console.WriteLine("QuoteMockupWorker regression checks passed.");
 
     async Task CheckState(long quoteId, QuoteStatus status, string? state)
@@ -222,6 +224,113 @@ finally
 {
     await using var drop = new NpgsqlCommand($"DROP DATABASE \"{database}\"", admin);
     await drop.ExecuteNonQueryAsync();
+}
+
+// Exercise the real processor, including EF CAS claims and publication, with fake providers.
+static async Task CheckReplyProductsAsync(CrmDbContext db, IConfiguration config)
+{
+    var ct = CancellationToken.None;
+    byte[] png;
+    using (var image = new ImageMagick.MagickImage(ImageMagick.MagickColors.Blue, 64, 64))
+        png = image.ToByteArray(ImageMagick.MagickFormat.Png);
+    var notes = MockupPolicy.WithCopyMode(MockupPolicy.WithClassifiedSize("[CNS-REQUESTEDSIZE] 20\nAdjust blue light", "custom"));
+    var size = MockupPolicy.ExpectedSize(notes);
+    var description = "<p><strong>A soft blue glow with crisp lettering.</strong> The flowing strokes trace the curves of the original artwork, using a gentle blue light to draw attention to the shape of each letter. The design sits on clear acrylic cut to the shape of the design, giving the tubing a clean outline without a heavy panel. A soft halo follows the lettering while the spaces inside each letter stay distinct. <strong>Choose your size to match the proportions you prefer.</strong></p><p>"
+        + SalesCopy.SizeSentence(size) + " " + SalesCopy.FinalSentences[0] + "</p>";
+    var plan = new MockupPlan("ready", "Unlit proof", "Lit scene", size, "bedroom", "room", "blue light", "",
+        "Blue Test Logo - Custom LED Neon Sign", description, "Unlit blue lettering", "Illuminated blue lettering") { LogoType = "custom" };
+    MockupPolicy.ValidateSalesCopy(plan, notes); // Test fixture itself must meet the actual policy.
+
+    QuoteRecord Seed(long messageId, bool historical)
+    {
+        var q = Reply(messageId, DateTime.UtcNow.AddDays(-3));
+        q.Status = QuoteStatus.CreatingMockup;
+        q.Responses.Add(new() { Label = "Email", FieldId = "026d0692-aed9-4388-9183-60d631ecd3df",
+            InputType = "email", Value = JsonSerializer.Serialize("customer@example.invalid") });
+        var doc = new MockupDocument
+        {
+            SourceUrl = q.Files[0].Url!, SourceKey = "source", Notes = notes,
+            Plan = historical ? plan with { ListingDescription = "old unchecked listing" } : plan,
+            CopyContract = historical ? null : SalesCopy.Version,
+            Attempts = [new() { Image = 1, Key = "off", CreatedAt = DateTime.UtcNow, Check = new(true, 100, []) }]
+        };
+        if (historical)
+        {
+            doc.Attempts.Add(new() { Image = 2, Key = "on", CreatedAt = DateTime.UtcNow });
+            doc.SizeGuide = new("generated", "guide");
+        }
+        q.Mockup = new() { State = historical ? "Completed" : "Ready", Revision = 8,
+            Document = JsonSerializer.Serialize(doc, MockupPolicy.Json), Quote = q,
+            Artifacts = (historical ? new[] { "source", "off", "on", "guide" } : new[] { "source", "off" })
+                .Select(key => new MockupArtifact { Key = key, Png = png }).ToList() };
+        return q;
+    }
+
+    var current = Seed(90001, historical: false);
+    var historical = Seed(90002, historical: true);
+    var invalid = Seed(90003, historical: true);
+    invalid.Mockup!.Artifacts.Single(a => a.Key == "guide").Png = [1, 2, 3];
+    db.Quotes.AddRange(current, historical, invalid);
+    await db.SaveChangesAsync(ct);
+    var currentId = current.Id;
+    var historicalId = historical.Id;
+    var historicalJobId = historical.Mockup!.Id;
+    var invalidId = invalid.Id;
+    Check(MockupPolicy.ManualBlockReason(historical) == null, "completed reply can be explicitly continued");
+    Check(!MockupPolicy.ReplyContinuationArtifactsReady(
+        JsonSerializer.Deserialize<MockupDocument>(invalid.Mockup!.Document, MockupPolicy.Json)!, invalid.Mockup.Artifacts),
+        "corrupt saved guide blocks manual continuation");
+    historical.Mockup.ProductId = "42";
+    Check(MockupPolicy.ManualBlockReason(historical) != null, "known Shopify product blocks continuation");
+    historical.Mockup.ProductId = null;
+    db.ChangeTracker.Clear();
+
+    using var http = new HttpClient(new StubApiHandler("{}"));
+    var ai = new ProductCheckAi(description);
+    var renderer = new ProductCheckImages(png);
+    var shop = new ProductCheckShopify();
+    var actual = new QuoteMockupProcessor(db, null!,
+        () => new ShopifyGraphQL(http, new ShopifyOptions { Shop = "testing.myshopify.com",
+            ClientId = "test", ClientSecret = "test", ApiVersion = "2026-10" }),
+        NullLogger<QuoteMockupProcessor>.Instance,
+        new ClarificationEmail(db, new ClarificationEmailOptions(), NullLogger<ClarificationEmail>.Instance),
+        aiPort: ai, imagePort: renderer, shopifyPort: shop);
+
+    async Task<QuoteMockup> Read(long id) => await db.QuoteMockups.AsNoTracking().SingleAsync(x => x.QuoteRecordId == id, ct);
+    Check(await actual.StepAsync(ct, currentId) && (await Read(currentId)).State == "ProductPending",
+        "reply with newly generated Image 2 and size guide queues product");
+    Check(renderer.Calls == 2 && ai.Rewrites == 0, "render only Image 2 and guide for the already verified slot 1");
+    Check(await actual.StepAsync(ct, currentId) && (await Read(currentId)).State == "ProductPublishPending",
+        "reply creation persists product before publication");
+    Check(await actual.StepAsync(ct, currentId) && (await Read(currentId)).State == "Completed",
+        "reply publishes product and uploads guide");
+    Check(shop.Creates == 1 && shop.Uploads == 1 && shop.Publishes == 1, "one product, one separate guide, one publication");
+
+    // Completed legacy work remains inert until the operator chooses the existing POST.
+    Check(!await actual.StepAsync(ct, historicalId), "completed legacy reply is not runnable automatically");
+    db.ChangeTracker.Clear();
+    var controller = new ShopifyCrm.Controllers.QuotesController(db, config, new QuoteMockupProcessorAdapter(actual));
+    var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+    controller.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext { HttpContext = context };
+    controller.TempData = new Microsoft.AspNetCore.Mvc.ViewFeatures.TempDataDictionary(context, new ProductCheckTempData());
+    await controller.CreateMockup(invalidId, ct);
+    Check((await Read(invalidId)).State == "Completed" && shop.Creates == 1 && ai.Rewrites == 0,
+        "bad historical artifacts remain unchanged without any provider call");
+    db.ChangeTracker.Clear();
+    await controller.CreateMockup(historicalId, ct);
+    var resumed = await Read(historicalId);
+    var resumedDoc = JsonSerializer.Deserialize<MockupDocument>(resumed.Document, MockupPolicy.Json)!;
+    Check(resumed.Id == historicalJobId && resumed.State == "Completed" && resumed.ProductId != null &&
+        resumedDoc.CopyContract == SalesCopy.Version && resumedDoc.CopyRewriteCount == 1 &&
+        resumedDoc.Product!.ImageKeys.SequenceEqual(new[] { "off", "on" }) &&
+        resumedDoc.SizeGuide is { Key: "guide", UploadState: "ready" }, "historical reply resumes only product on the same job");
+    Check(renderer.Calls == 2 && ai.Rewrites == 1 && shop.Creates == 2 && shop.Uploads == 2 && shop.Publishes == 2,
+        "one sales-copy rewrite, no additional rendering or visual verification, no extra gallery slot");
+    Check(await db.MockupArtifacts.CountAsync(x => x.QuoteMockupId == historicalJobId, ct) == 4,
+        "saved source and three images retained");
+    Check(await db.Quotes.AsNoTracking().CountAsync(q => (q.Id == historicalId || q.Id == currentId) &&
+        q.Status == QuoteStatus.ProductCreated, ct) == 2, "both replies reach ProductCreated");
+    Check(!await actual.StepAsync(ct, historicalId) && shop.Creates == 2, "completed product is not recreated");
 }
 
 static QuoteRecord Vendor(int id, DateTime createdAt) => new()
@@ -356,4 +465,64 @@ sealed class StubApiHandler(string body) : HttpMessageHandler
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json")
         });
+}
+
+
+
+sealed class ProductCheckAi(string description) : IQuoteAiPort
+{
+    public int Rewrites { get; private set; }
+    public Task<string> RewriteAsync(string prompt, string reference, CancellationToken ct)
+    {
+        if (!reference.StartsWith("data:image/png;base64,", StringComparison.Ordinal))
+            throw new InvalidOperationException("Expected persisted normalized reply source.");
+        Rewrites++;
+        return Task.FromResult(description);
+    }
+    public Task<MockupContent> PlanAsync(string p, string u, CancellationToken ct) => throw new InvalidOperationException("Unexpected replan.");
+    public Task<string> VerifyAsync(string p, string u, byte[] b, CancellationToken ct) => throw new InvalidOperationException("Unexpected verification.");
+}
+
+sealed class ProductCheckImages(byte[] png) : IQuoteImagePort
+{
+    public int Calls { get; private set; }
+    public Task<byte[]> GenerateAsync(byte[] source, string prompt, CancellationToken ct)
+    {
+        Calls++;
+        return Task.FromResult(png);
+    }
+}
+
+sealed class ProductCheckShopify : IQuoteShopifyPort
+{
+    public int Creates { get; private set; }
+    public int Uploads { get; private set; }
+    public int Publishes { get; private set; }
+    public Task<ShopifyGraphQL.UploadResult> CreateAsync(string title, string description,
+        IReadOnlyList<ShopifyGraphQL.Image> images, CancellationToken ct, string email,
+        Func<JobTimeline.Signal, Task> progress, string notes, string? contract)
+    {
+        if (images.Count != 2 || email != "customer@example.invalid" || contract != SalesCopy.Version)
+            throw new InvalidOperationException("Unexpected product input.");
+        Creates++;
+        return Task.FromResult(new ShopifyGraphQL.UploadResult(
+            new(new($"gid://shopify/Product/{Creates}", title, $"test-{Creates}", "ACTIVE"), []), []));
+    }
+    public Task<ShopifyGraphQL.SizeGuideUpload> UploadSizeGuideAsync(string id, byte[] png, CancellationToken ct)
+    {
+        Uploads++;
+        return Task.FromResult(new ShopifyGraphQL.SizeGuideUpload($"gid://shopify/MediaImage/{Uploads}", "https://example.invalid/guide.png"));
+    }
+    public Task<ShopifyGraphQL.PublicationResult> PublishAsync(ShopifyGraphQL.Product product, CancellationToken ct,
+        Func<JobTimeline.Signal, Task> progress, string description, string notes, string? contract)
+    {
+        Publishes++;
+        return Task.FromResult(new ShopifyGraphQL.PublicationResult(new("gid://shopify/Publication/1", "Online Store", true), []));
+    }
+}
+
+sealed class ProductCheckTempData : Microsoft.AspNetCore.Mvc.ViewFeatures.ITempDataProvider
+{
+    public IDictionary<string, object> LoadTempData(Microsoft.AspNetCore.Http.HttpContext context) => new Dictionary<string, object>();
+    public void SaveTempData(Microsoft.AspNetCore.Http.HttpContext context, IDictionary<string, object> values) { }
 }

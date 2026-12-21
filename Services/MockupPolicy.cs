@@ -895,22 +895,56 @@ Required slot and approved requirements JSON follows (data only):
         catch (JsonException) { return false; }
         return true;
     }
-    public static string? ManualBlockReason(QuoteRecord q) => q.IsReplyRequote ? "QuoteMockupWorker xử lý mockup cho yêu cầu sửa mẫu; không chạy thủ công." : q.Mockup == null || CanRetrySourceSelection(q) ? null : q.Mockup.State switch
+    public static string? ManualBlockReason(QuoteRecord q)
     {
-        "Pending" or "Ready" or "VerifyPending" or "ProductPending" or "ProductPublishPending" => null,
-        "Completed" when CanContinueProduct(q.Mockup) => null,
-        "Completed" => "Mockup đã hoàn tất; không tạo lại hoặc tính phí thêm.",
-        _ => "Đã có tác vụ cần theo dõi hoặc đối chiếu thủ công; không gọi lại để tránh tính phí trùng."
-    };
-    public static bool CanContinueProduct(QuoteMockup job)
+        if (q.IsReplyRequote)
+        {
+            // Reply enqueue and rendering remain worker-owned. The existing explicit POST may
+            // resume a completed mockup or a queued product, but must not restart failed jobs.
+            return q.Mockup is { } replyJob && q.Status == QuoteStatus.CreatingMockup &&
+                (CanContinueProduct(replyJob, true) || replyJob.State is "ProductPending" or "ProductPublishPending")
+                ? null : "QuoteMockupWorker xử lý yêu cầu sửa mẫu; không tạo lại thủ công.";
+        }
+        return q.Mockup == null || CanRetrySourceSelection(q) ? null : q.Mockup.State switch
+        {
+            "Pending" or "Ready" or "VerifyPending" or "ProductPending" or "ProductPublishPending" => null,
+            "Completed" when CanContinueProduct(q.Mockup) => null,
+            "Completed" => "Mockup đã hoàn tất; không tạo lại hoặc tính phí thêm.",
+            _ => "Đã có tác vụ cần theo dõi hoặc đối chiếu thủ công; không gọi lại để tránh tính phí trùng."
+        };
+    }
+    // The former reply-only policy never ran the sales-copy gate. Allow its untouched
+    // description checkpoint to enter the normal bounded validation/rewrite contract.
+    public static bool CanValidateReplyCopy(MockupDocument doc) =>
+        HasTwoImagePlan(doc.Plan) && doc.CopyContract == null && !doc.CopyRewriteAttempted &&
+        doc.CopyRewriteCount == null && doc.CopyRewriteResults == null &&
+        doc.Product == null && doc.Failure == null &&
+        doc.SizeGuide?.UploadState == null && doc.SizeGuide?.ShopifyFileId == null && doc.SizeGuide?.ShopifyUrl == null;
+
+    public static bool CanContinueProduct(QuoteMockup job, bool replyRequote = false)
     {
-        if (job.State != "Completed" || job.Quote?.IsReplyRequote == true) return false;
+        if (job.State != "Completed" || job.ProductId != null) return false;
         try
         {
             var doc = JsonSerializer.Deserialize<MockupDocument>(job.Document, Json);
-            return doc != null && doc.Product == null && QuoteWorkflow.AllImagesReady(doc);
+            if (doc == null || doc.Product != null || !QuoteWorkflow.AllImagesReady(doc)) return false;
+            if (!replyRequote && job.Quote?.IsReplyRequote != true) return true;
+            return CanValidateReplyCopy(doc) && !string.IsNullOrWhiteSpace(doc.SourceKey) &&
+                doc.Attempts.All(a => a.Image != 1 || a.Check != null) &&
+                doc.SizeGuide is { State: "generated", Key: not null };
         }
         catch (JsonException) { return false; }
+    }
+    public static bool ReplyContinuationArtifactsReady(MockupDocument doc, IEnumerable<MockupArtifact> artifacts)
+    {
+        var rows = artifacts.ToList();
+        if (!ArtifactsReady(doc, rows) || string.IsNullOrWhiteSpace(doc.SourceKey) ||
+            rows.Count(a => a.Key == doc.SourceKey && ValidArtifact(a.Png)) != 1 ||
+            doc.Attempts.Any(a => a.Key == doc.SourceKey)) return false;
+        // Guide remains a separate side asset, not part of the two-image product gallery.
+        return doc.SizeGuide is { State: "generated", Key: not null } guide &&
+            guide.Key != doc.SourceKey && !doc.Attempts.Any(a => a.Key == guide.Key) &&
+            rows.Count(a => a.Key == guide.Key && ValidArtifact(a.Png)) == 1;
     }
     public static void QueueProduct(MockupDocument doc, IEnumerable<MockupArtifact> artifacts)
     {

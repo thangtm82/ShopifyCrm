@@ -208,8 +208,8 @@
                 }
                 @if (mockup.State == "Completed" && document?.Product == null)
                 {
-                    @if (ShopifyCrm.Services.MockupPolicy.CanContinueProduct(mockup))
-                    { <p>Mockup lịch sử đủ điều kiện checkpoint: dùng nút xử lý để tiếp tục chỉ bước product; hệ thống kiểm tra lại cả hai PNG, không tạo lại ảnh.</p> }
+                    @if (ShopifyCrm.Services.MockupPolicy.CanContinueProduct(mockup, Model.IsReplyRequote))
+                    { <p>Mockup lịch sử đủ điều kiện checkpoint: dùng nút xử lý ở danh sách Quote để tiếp tục. Hệ thống kiểm tra ảnh đã lưu và nội dung listing, không tạo lại ảnh.</p> }
                     else
                     { <p role="alert">Mockup lịch sử chưa đủ điều kiện tiếp tục product. Cần đối soát checkpoint và ảnh thủ công; không reset hoặc tạo lại tác vụ đã tính phí.</p> }
                 }
