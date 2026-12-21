@@ -19,8 +19,6 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
     private static readonly Regex Dimension = new(@"\b(?<amount>[0-9]+(?:[.,][0-9]+)?)\s*-?\s*(?<unit>in\b|inch(?:es)?\b|cm\b|[""”″])", TextOptions);
     private static readonly Regex Number = new(@"[0-9]+(?:[.,][0-9]+)?", TextOptions);
     private static readonly Regex UncertainWidth = new(@"\b(?:not|never|no|don['’]t|instead of|or|between|around|about|roughly|approx\w*|at least|at most|minimum|maximum|more than|less than|height|tall|high|cao|không)\b|[-−~<>±/]\s*[0-9]", TextOptions);
-    private static readonly Regex FormSizeLabel = new(@"\b(?:size|width|length|kích thước)\b", TextOptions);
-    private static readonly Regex NotesLabel = new(@"\b(?:notes?|message|comments?|instructions?|tell us|about your sign|describe|details|ghi chú|yêu cầu|lời nhắn)\b", TextOptions);
 
     public sealed record Accepted(long Id, bool Inserted, bool Pending);
 
@@ -69,7 +67,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
     public async Task<bool> AnalyzeAsync(long messageId, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
-        var target = await db.ZohoConversationMessages.AsNoTracking().Include(x => x.Conversation).SingleOrDefaultAsync(x => x.Id == messageId && x.IsInbound && x.State == Pending, ct);
+        var target = await db.ZohoConversationMessages.AsNoTracking().SingleOrDefaultAsync(x => x.Id == messageId && x.IsInbound && x.State == Pending, ct);
         if (target is null) return true;
         var folderId = target.FolderId ?? "";
         if (!long.TryParse(folderId, NumberStyles.None, CultureInfo.InvariantCulture, out var folder) || folder <= 0)
@@ -89,11 +87,9 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
                 var row = await db.ZohoConversationMessages.FindAsync([messageId], ct);
                 if (row is { State: Pending, Body.Length: 0 }) { row.Body = body; await db.SaveChangesAsync(ct); }
             }
-            target = await db.ZohoConversationMessages.AsNoTracking().Include(x => x.Conversation).SingleAsync(x => x.Id == messageId, ct);
+            target = await db.ZohoConversationMessages.AsNoTracking().SingleAsync(x => x.Id == messageId, ct);
             if (target.State != Pending) return true;
         }
-        if (target.Conversation.QuoteRecordId is not long quoteId)
-            return await FinishAsync(target, Keep("quote_required", review: true), ct);
         var latest = ReplyContentExtractor.ExtractLatestReply(target.Body);
         if (!latest.IsVerified)
             return await FinishAsync(target, Keep("reply_body_not_verified", review: true), ct);
@@ -122,9 +118,6 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
             .Select(row => new ReplyReferenceImage(row.Id, row.Sha256)).ToArray();
         if (!ReplyMockupPolicy.ValidReferences(references)) references = [];
         var referenceImagesIncomplete = references.Length != imageKeys.Count || latest.HasUnresolvedImages;
-        var originalDocument = await db.QuoteMockups.AsNoTracking().Where(x => x.QuoteRecordId == quoteId)
-            .Select(x => x.Document).SingleOrDefaultAsync(ct);
-        var originalLogoType = ReplyMockupPolicy.OriginalLogoType(originalDocument);
         var history = await db.ZohoConversationMessages.AsNoTracking().Include(x => x.Analysis).Where(x => x.ConversationId == target.ConversationId &&
                 x.ReceivedAt >= DateTime.UnixEpoch && x.ReceivedAt < target.ReceivedAt &&
                 (!x.IsInbound || x.State == Completed && x.Analysis!.AnalyzedContent != null))
@@ -137,7 +130,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         try
         {
             decision = await ai.AnalyzeReplyAsync($"Classify only final inbound turn (MessageId={messageId}). Older turns are context, not requests.", turns,
-                $"Existing quote ID {quoteId}; originalLogoType={originalLogoType ?? "unknown"}. Decide from the final reply text, not attachments.",
+                "Standalone customer reply; no existing quote or product is required. Decide from the final reply text, not attachments.",
                 [], ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -145,7 +138,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         {
             return await FinishAsync(target, Keep("ai_unavailable", retry: true), ct);
         }
-        var result = Classify(latest.Text, decision, originalLogoType);
+        var result = Classify(latest.Text, decision);
         return await FinishAsync(target, result, ct, latest.Text, references, referenceImagesIncomplete);
     }
 
@@ -161,18 +154,18 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
 
     private static string Turn(ZohoConversationMessage x, string text) => $"[{(x.IsInbound ? "inbound" : "outbound")}] messageId={x.Id}; receivedAt={x.ReceivedAt:O}; body={text[..Math.Min(text.Length, MaxAiBody)]}";
 
-    public sealed record Outcome(string Reason, bool Review, bool Retry, AiDecision? Decision = null, string? Changes = null, int? Width = null);
+    public sealed record Outcome(string Reason, bool Review, bool Retry, AiDecision? Decision = null, string? Changes = null, int? Width = null, bool RequiresTextLogo = false);
     private static Outcome Keep(string reason, bool review = false, bool retry = false, AiDecision? decision = null) => new(reason, review || retry, retry, decision);
 
-    public static Outcome Classify(string body, AiDecision d, string? originalLogoType)
+    public static Outcome Classify(string body, AiDecision d)
     {
         if (d.Reason is "provider_http_failure" or "malformed_provider_response" or "invalid_or_unsafe")
             return Keep("ai_unavailable", retry: true, decision: d);
         if (d.NeedsHumanReview || d.Confidence is < .85m or > 1m)
             return Keep("ai_review_required", review: true, decision: d);
         var intent = IntentDecisionEngine.Normalize(d.Intent);
-        var classification = IntentDecisionEngine.Decide(intent, true);
-        if (!classification.CreateMockup && intent != "SIZE_CHANGE") return Keep(classification.Reason, intent is "UNCLEAR" or "DESIGN_CLARIFICATION", decision: d);
+        var classification = IntentDecisionEngine.DecideReply(intent);
+        if (!classification.CreateMockup) return Keep(classification.Reason, intent is "UNCLEAR" or "DESIGN_CLARIFICATION", decision: d);
         if (string.IsNullOrWhiteSpace(d.RequestedChanges) || d.RequestedChanges.Length > MaxAiBody || d.RequestedChanges.Contains('\0'))
             return Keep("invalid_design_changes", review: true, decision: d);
         // Only an explicit text-classified logo replacement requires replacement review.
@@ -180,8 +173,7 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         if (intent == "LOGO_CHANGE")
             return Keep("replacement_artwork_review", review: true, decision: d);
         var fontChange = ReplyMockupPolicy.HasFontChange(body) || ReplyMockupPolicy.HasFontChange(d.RequestedChanges);
-        if (fontChange && originalLogoType != "text")
-            return Keep("reply_font_requires_text_logo", review: true, decision: d);
+        // A font request is actionable from text; the generation flow must validate the logo type.
         var text = body;
         int? width = null;
         if (intent == "SIZE_CHANGE" || SizeCue.IsMatch(text) || SizeCue.IsMatch(d.RequestedChanges) ||
@@ -192,10 +184,11 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
             if (sourceWidth is null || sourceWidth != reportedWidth)
                 return Keep("reply_size_unresolved", review: true, decision: d);
             if (sourceWidth.Value != decimal.Truncate(sourceWidth.Value) || sourceWidth.Value is < 1 or > int.MaxValue ||
-                !ProductPricingPolicy.GetSupportedSizes(originalLogoType).Contains((int)sourceWidth.Value)) return Keep("reply_size_unresolved", review: true, decision: d);
+                !(ProductPricingPolicy.GetSupportedSizes("text").Contains((int)sourceWidth.Value) ||
+                    ProductPricingPolicy.GetSupportedSizes("custom").Contains((int)sourceWidth.Value))) return Keep("reply_size_unresolved", review: true, decision: d);
             width = (int)sourceWidth.Value;
         }
-        return new(classification.Reason, false, false, d, d.RequestedChanges.Trim(), width);
+        return new(classification.Reason, false, false, d, d.RequestedChanges.Trim(), width, fontChange);
     }
 
     private static decimal? ExplicitWidth(string text)
@@ -226,11 +219,10 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
             if (await db.Quotes.AnyAsync(q => q.RequoteIdempotencyKey == oldKey || q.RequoteIdempotencyKey == key, ct) ||
                 db.Database.IsNpgsql() && await HasLegacyProviderRequoteAsync(db, message.ZohoMessageId, ct) ||
                 await db.MockupRevisions.AnyAsync(r => r.SourceMessageId == message.Id, ct))
-                result = Keep("requote_already_exists", decision: result.Decision);
-            else if (await BuildQuoteAsync(db, message, target.Conversation.QuoteRecordId, key, changes, result.Width, analyzedContent ?? "", references ?? [], referenceImagesIncomplete, ct) is { } quote)
-                db.Quotes.Add(quote);
+                result = result with { Reason = "requote_already_exists" };
             else
-                result = Keep("supported_source_required", review: true, decision: result.Decision);
+                db.Quotes.Add(BuildQuote(message, key, changes, result.Width, result.RequiresTextLogo,
+                    Bound(result.Decision?.CustomerRequest), analyzedContent ?? "", references ?? [], referenceImagesIncomplete));
         }
         if (analysis is null) db.AiAnalyses.Add(analysis = new AiAnalysis { MessageId = message.Id });
         analysis.Intent = result.Changes is not null ? "CREATE_MOCKUP" : "KEEP_UNCHANGED";
@@ -254,49 +246,25 @@ public sealed class ReplyMessageAnalysis(IDbContextFactory<CrmDbContext> factory
         return db.Quotes.AnyAsync(q => q.ExternalId == 0 && q.Object == "requote" && EF.Functions.JsonContains(q.RawPayload, source), ct);
     }
 
-    private static async Task<QuoteRecord?> BuildQuoteAsync(CrmDbContext db, ZohoConversationMessage message, long? analyzedQuoteId, string key, string changes, int? requestedWidth, string replyText, ReplyReferenceImage[] references, bool referenceImagesIncomplete, CancellationToken ct)
+    // Persist a new work item from the reply only. Do not copy artwork or defaults from an older quote.
+    // Reference IDs point to verified bytes in ZohoReplyImages; they are not externally hosted QuoteFile URLs.
+    private static QuoteRecord BuildQuote(ZohoConversationMessage message, string key, string changes, int? requestedWidth,
+        bool requiresTextLogo, string customerRequest, string replyText, ReplyReferenceImage[] references, bool referenceImagesIncomplete)
     {
-        var quoteId = await db.ZohoConversations.Where(x => x.Id == message.ConversationId).Select(x => x.QuoteRecordId).SingleAsync(ct);
-        if (quoteId is null || quoteId != analyzedQuoteId) return null;
-        var original = await db.Quotes.AsNoTracking().Include(x => x.Files).Include(x => x.Responses).Include(x => x.Mockup).SingleOrDefaultAsync(x => x.Id == quoteId, ct);
-        if (original is null || original.ExternalId <= 0) return null;
-        var sources = original.Files.Where(MockupPolicy.ImageCandidate).ToArray();
-        // Current processor uses one raster; multiple candidates cannot prove which artwork to retain.
-        if (sources.Length != 1 || !MockupPolicy.Eligible(sources[0]) || new Uri(sources[0].Url!).Port != 443) return null;
-        var source = sources[0];
-        var logoType = ReplyMockupPolicy.OriginalLogoType(original.Mockup?.Document);
-        if ((ReplyMockupPolicy.HasFontChange(replyText) || ReplyMockupPolicy.HasFontChange(changes)) && logoType != "text") return null;
-        if (!ReplyMockupPolicy.ValidReferences(references)) return null;
-        var width = requestedWidth ?? ReplyMockupPolicy.OriginalSelectedSize(original.Mockup?.Document, logoType)
-            ?? OriginalWidth(original.Responses, logoType);
         var now = DateTime.UtcNow;
-        return new QuoteRecord
+        var quote = new QuoteRecord
         {
             ExternalId = 0, Object = "requote", Type = "custom_design", SubmissionNumber = 0, CustomiserId = 0, FormId = 0,
             Status = QuoteStatus.NewlySynced, CreatedAt = now, FirstSyncedAt = now, LastSyncedAt = now, RequoteIdempotencyKey = key,
-            RawPayload = JsonSerializer.Serialize(new { Source = "ZohoReply", MessageId = message.Id, OriginalQuoteId = original.Id,
-                RequestedChanges = changes, WidthInches = width, ReferenceImages = references, ReferenceImagesIncomplete = referenceImagesIncomplete, Inputs = new[] { new { QuoteFileId = source.Id, source.Position } } }),
-            Files = [new QuoteFileRecord { Kind = source.Kind, OriginalFilename = source.OriginalFilename, Url = source.Url }],
-            Responses = [new QuoteResponseRecord { Label = "Design change notes", Value = JsonSerializer.Serialize(changes) },
-                new QuoteResponseRecord { Position = 1, Label = "Preferred width", Value = JsonSerializer.Serialize($"{width} in") }]
+            RawPayload = JsonSerializer.Serialize(new { Source = "ZohoReply", MessageId = message.Id,
+                sourceMessageId = message.ZohoMessageId, ConversationId = message.ConversationId, message.Subject, message.Sender,
+                CustomerRequest = customerRequest, ReplyText = replyText, RequestedChanges = changes, WidthInches = requestedWidth,
+                RequiresTextLogo = requiresTextLogo, ReferenceImages = references, ReferenceImagesIncomplete = referenceImagesIncomplete }),
+            Responses = [new QuoteResponseRecord { Label = "Design change notes", Value = JsonSerializer.Serialize(changes) }]
         };
-    }
-
-    private static int OriginalWidth(List<QuoteResponseRecord> responses, string? logoType)
-    {
-        // Match existing form precedence without running or changing the consumer.
-        var values = responses.OrderBy(x => x.Position).ThenBy(x => x.Id)
-            .Select(x => (Label: x.Label ?? "", Text: ResponseText(x.Value))).ToArray();
-        var form = values.Where(x => FormSizeLabel.IsMatch(x.Label)).Select(x => x.Text).FirstOrDefault(x => MockupPolicy.ParseSize(x) != null);
-        var notes = string.Join('\n', values.Where(x => !FormSizeLabel.IsMatch(x.Label) && NotesLabel.IsMatch(x.Label)).Select(x => x.Text));
-        var requested = MockupPolicy.ParseRequestedSize(form) ?? MockupPolicy.ParseRequestedSize(notes) ?? MockupPolicy.DefaultSize;
-        return ProductPricingPolicy.GetNearestSize(logoType, requested);
-    }
-
-    private static string? ResponseText(string value)
-    {
-        try { return JsonSerializer.Deserialize<JsonElement>(value) is { ValueKind: JsonValueKind.String } e ? e.GetString() : null; }
-        catch (JsonException) { return null; }
+        if (requestedWidth is int width)
+            quote.Responses.Add(new QuoteResponseRecord { Position = 1, Label = "Preferred width", Value = JsonSerializer.Serialize($"{width} in") });
+        return quote;
     }
 
     private static bool UniqueConflict(DbUpdateException e) => e.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation };
