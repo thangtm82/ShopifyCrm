@@ -1,3 +1,30 @@
+## Multipart image-edits provider (optional)
+
+The existing `QuoteImage:Provider` selector accepts `chatgpt` (unchanged default), `openai` (unchanged JSON/binary image generations) or `openai-edits` (new multipart endpoint). Configure the new provider independently of the `OpenAI` section used for logo classification, planning, and verification. Keep real API keys in user secrets or environment variables; do not commit them.
+
+```json
+{
+  "QuoteImage": {
+    "Provider": "openai-edits",
+    "Edits": {
+      "Endpoint": "http://localhost:3000/v1/images/edits",
+      "Model": "gpt-image-2.6",
+      "ApiKey": ""
+    }
+  }
+}
+```
+
+For local development, set the secret using `dotnet user-secrets set "QuoteImage:Edits:ApiKey" "<your-key>"` from the project directory. In deployment, set `QuoteImage__Edits__ApiKey` through the environment/secret manager. The endpoint defaults to the supplied local URL; the model defaults to `gpt-image-2.6`. HTTP is permitted only for loopback; remote endpoints must use HTTPS. If the app and gateway run on different machines or containers, localhost refers to the app's own host/network namespace. The new options are validated only when the new provider is selected. A restart applies configuration changes.
+
+The multipart request sends exactly `model`, `prompt`, and `image` (binary PNG, filename `reference.png`, MIME `image/png`), with a separate Bearer token. It reads one `data[0].b64_json` from JSON, validates the decoded PNG using the existing artifact validator, and returns the bytes without modifying them. Extra response fields like `created`, `revised_prompt` and `usage` are ignored. No new public controller route is exposed. Image 1, Image 2 and local Size Guide use the selected provider through the shared `IQuoteImagePort`. Existing source preparation, AI verification, product creation and failure handling are unchanged. HTTP failure, timeout or invalid output never triggers automatic retry or a provider fallback because a render may already have been billed. The timeout is 10 minutes and the response is bounded.
+
+Offline contract checks (no actual gateway calls):
+
+```powershell
+dotnet run --project harness/image-edits/ImageEditsChecks.csproj
+```
+
 # Current two-image Shopify workflow with local Image 3 (supersedes conflicting historical notes below)
 
 When a new Image 2 is generated the processor commits Image 2 and a separate in-flight size-guide checkpoint before requesting Image 3 from the existing image provider using the exact saved Image 2 PNG. The prompt requests the same illuminated sign front-on, isolated on transparent alpha or pure black, without the room or measurements. Image 3 receives existing PNG integrity validation only, no visual AI verification. Its PNG is persisted in the private mockup artifact store under a separate GUID, linked by `MockupDocument.SizeGuide.Key` and available from the quote details download link. It is not a gallery attempt and is never selected for Shopify media. No schema migration or change to product keys, order or generic media. Ordinary provider/output failure records a sanitized separate failed result and allows the existing pair to continue; crash/cancellation leaves the in-flight job quarantined for reconciliation. No backfill of completed pairs or retry of Image 3. All newly generated Image 2 artifacts trigger the fixed Image 3 prompt; completed pairs are not backfilled. Historical prompt fields are accepted for compatibility but ignored.
