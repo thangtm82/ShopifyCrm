@@ -129,7 +129,7 @@ public sealed class EfConversationStore(CrmDbContext db) : IConversationStore
     {
         foreach (var image in images.Where(x => x.Content is { Length: > 0 } && (!string.IsNullOrWhiteSpace(x.Id) || !string.IsNullOrWhiteSpace(x.ContentId))))
         {
-            var row = new ZohoReplyImageRecord { MessageId = message.Id, ZohoMessageId = message.ZohoMessageId, FolderId = folderId, Kind = image.Kind, AttachmentId = image.Id, ContentId = image.ContentId, FileName = Path.GetFileName(image.FileName.Replace('\\', '/')), ContentType = image.ContentType ?? "application/octet-stream", Content = image.Content, Size = image.Content.LongLength, Sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(image.Content)).ToLowerInvariant() };
+            var row = new ZohoReplyImageRecord { MessageId = message.Id, ZohoMessageId = message.ZohoMessageId, FolderId = folderId, Kind = image.Kind, AttachmentId = image.Id, ContentId = image.ContentId, FileName = Path.GetFileName(image.FileName.Replace('\\', '/')), ContentType = ReplyDbImage.NormalizeRasterMime(image.ContentType, SourceConverter.Sniff(image.Content, null)), Content = image.Content, Size = image.Content.LongLength, Sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(image.Content)).ToLowerInvariant() };
             if (!await db.ZohoReplyImages.AnyAsync(x => x.ZohoMessageId == row.ZohoMessageId && x.Kind == row.Kind && x.AttachmentId == row.AttachmentId && x.ContentId == row.ContentId, ct)) db.ZohoReplyImages.Add(row);
         }
         await db.SaveChangesAsync(ct);

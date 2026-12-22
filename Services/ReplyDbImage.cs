@@ -5,7 +5,8 @@ using ShopifyCrm.Models;
 namespace ShopifyCrm.Services;
 
 // Internal storage locator, not a network URL. Pin the bytes and keep the original
-// five-field file schema. The flag prevents automatic use of a partial inventory.
+// five-field file schema. Incomplete is a legacy inventory hint, not proof that
+// an individual image is invalid. Retain parsing for existing immutable payloads.
 public sealed record ReplyDbImage(long Id, string Filename, string Sha256, bool Incomplete)
 {
     private const string Prefix = "db://zoho-reply-images/";
@@ -56,6 +57,20 @@ public sealed record ReplyDbImage(long Id, string Filename, string Sha256, bool 
     {
         "image/png" => ".png", "image/jpeg" => ".jpg", "image/webp" => ".webp", _ => null
     };
+
+    public static bool IsGenericMime(string? mime) => string.IsNullOrWhiteSpace(mime) ||
+        string.Equals(mime.Trim(), "application/octet-stream", StringComparison.OrdinalIgnoreCase);
+
+    // A generic transport MIME says nothing about the actual encoding. Only infer a
+    // supported raster from magic bytes; never override a specific conflicting MIME.
+    public static string NormalizeRasterMime(string? mime, string actualFormat) =>
+        IsGenericMime(mime) ? actualFormat switch
+        {
+            "png" => "image/png",
+            "jpg" => "image/jpeg",
+            "webp" => "image/webp",
+            _ => "application/octet-stream"
+        } : mime!;
 
     public static string RasterExtension(string? name)
     {

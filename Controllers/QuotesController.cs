@@ -76,19 +76,29 @@ public class QuotesController(CrmDbContext db, IConfiguration config, IQuoteMock
                     job = MockupPolicy.EnqueueManual(quote);
                     if (job != null) db.QuoteMockups.Add(job);
                 }
-                if (job != null && MockupPolicy.CanContinueProduct(job))
+                if (job != null && MockupPolicy.CanContinueProduct(job, quote.IsReplyRequote))
                 {
                     var doc = System.Text.Json.JsonSerializer.Deserialize<MockupDocument>(job.Document, MockupPolicy.Json)!;
                     var artifacts = await db.MockupArtifacts.AsNoTracking().Where(x => x.QuoteMockupId == job.Id).ToListAsync(ct);
-                    if (!MockupPolicy.ArtifactsReady(doc, artifacts))
+                    if (!(quote.IsReplyRequote ? MockupPolicy.ReplyContinuationArtifactsReady(doc, artifacts)
+                        : MockupPolicy.ArtifactsReady(doc, artifacts)))
                     {
                         // Leave document, known product identity and history untouched; never call providers.
                         TempData["MockupMessage"] = "Chưa hoàn tất mockup; xem trạng thái đã lưu và đối chiếu thủ công trước khi thử lại.";
                         return RedirectToAction(nameof(Index), new { page, status = filterStatus });
                     }
-                    MockupPolicy.QueueProduct(doc, artifacts);
-                    job.Document = System.Text.Json.JsonSerializer.Serialize(doc, MockupPolicy.Json);
-                    job.State = "ProductPending";
+                    if (quote.IsReplyRequote)
+                    {
+                        // Explicit, one-job continuation. Ready is claimed by the same processor
+                        // which validates the stored copy and skips rendering an already complete pair.
+                        job.State = "Ready";
+                    }
+                    else
+                    {
+                        MockupPolicy.QueueProduct(doc, artifacts);
+                        job.Document = System.Text.Json.JsonSerializer.Serialize(doc, MockupPolicy.Json);
+                        job.State = "ProductPending";
+                    }
                     job.Revision++;
                     job.UpdatedAt = DateTime.UtcNow;
                 }
@@ -109,7 +119,7 @@ public class QuotesController(CrmDbContext db, IConfiguration config, IQuoteMock
                 var state = await processor.RunManualAsync(id, ct);
                 message = state switch
                 {
-                    "ProductCreated" => "Đã tạo Shopify product ACTIVE và xác nhận xuất bản Online Store; không gửi email.",
+                    "Completed" or "ProductCreated" => "Đã tạo Shopify product ACTIVE và xác nhận xuất bản Online Store; không gửi email.",
                     "NeedsReview" or "Clarification" => "Cần xem chi tiết để làm rõ hoặc đối chiếu thủ công; chưa hoàn tất mockup.",
                     _ => "Tác vụ đang bận hoặc cần đối chiếu; xem trạng thái đã lưu. Không tự gửi lại để tránh tính phí trùng."
                 };

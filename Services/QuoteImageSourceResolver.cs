@@ -21,7 +21,7 @@ public static class QuoteImageSourceResolver
 
     public static async Task<Image> ReadReplyAsync(CrmDbContext db, long quoteId, string url, bool displayOnly, CancellationToken ct)
     {
-        if (!ReplyDbImage.TryParse(url, out var reference) || reference == null || (!displayOnly && reference.Incomplete))
+        if (!ReplyDbImage.TryParse(url, out var reference) || reference == null)
             throw Failure("invalid_reply_image_locator");
         var quote = await db.Quotes.AsNoTracking().Include(q => q.Files).SingleOrDefaultAsync(q => q.Id == quoteId, ct);
         if (quote == null || !ReplyDbImage.IsMappedQuote(quote) ||
@@ -38,14 +38,71 @@ public static class QuoteImageSourceResolver
             .Where(i => i.Id == reference.Id && i.MessageId == messageId && i.Size > 0 && i.Size <= SourceConverter.MaxInputBytes)
             .Select(i => new { i.Content, i.ContentType, i.FileName, i.Size, i.Sha256 }).SingleOrDefaultAsync(ct);
         if (row == null) throw Failure("reply_image_missing");
-        var ext = ReplyDbImage.ExtensionForMime(row.ContentType);
-        if (ext == null || ext != ReplyDbImage.RasterExtension(reference.Filename) ||
-            row.Content.LongLength != row.Size || row.Content.LongLength > SourceConverter.MaxInputBytes ||
-            !string.Equals(row.Sha256, reference.Sha256, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(Convert.ToHexString(SHA256.HashData(row.Content)), reference.Sha256, StringComparison.OrdinalIgnoreCase) ||
-            "." + SourceConverter.Sniff(row.Content, null) != ext)
-            throw Failure("reply_image_integrity");
+        if (row.Content.LongLength != row.Size || row.Content.LongLength > SourceConverter.MaxInputBytes)
+            throw Failure("reply_image_size_mismatch");
+        if (!string.Equals(row.Sha256, reference.Sha256, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Convert.ToHexString(SHA256.HashData(row.Content)), reference.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw Failure("reply_image_hash_mismatch");
+
+        // Old stored Zoho attachments may have a generic MIME even when the bytes are
+        // genuine PNG/JPEG/WEBP. Infer only from the unchanged, hash-verified binary.
+        // Specific conflicting types, unsupported signatures and filename mismatches fail.
+        var actualFormat = SourceConverter.Sniff(row.Content, null);
+        var mime = ReplyDbImage.NormalizeRasterMime(row.ContentType, actualFormat);
+        var ext = ReplyDbImage.ExtensionForMime(mime);
+        if (ext == null) throw Failure("reply_image_invalid_mime");
+        if (ext != ReplyDbImage.RasterExtension(reference.Filename) || "." + actualFormat != ext)
+            throw Failure("reply_image_format_mismatch");
         return new(row.Content, ext == ".jpg" ? "image/jpeg" : ext == ".png" ? "image/png" : "image/webp");
+    }
+
+    // Only reopen an old integrity review if at least one generic-MIME file now
+    // passes the entire existing private DB reader. Do not change bytes/hash/metadata.
+    public static async Task<bool> HasRecoverableGenericMimeSourceAsync(CrmDbContext db, QuoteRecord quote, CancellationToken ct)
+    {
+        if (!ReplyDbImage.IsMappedQuote(quote) || !ReplyDbImage.TryMessageId(quote.RequoteIdempotencyKey, out var messageId))
+            return false;
+        foreach (var file in MockupPolicy.Sources(quote))
+        {
+            if (!ReplyDbImage.TryParse(file.Url, out var locator) || locator == null) continue;
+            var mime = await db.ZohoReplyImages.AsNoTracking()
+                .Where(i => i.Id == locator.Id && i.MessageId == messageId)
+                .Select(i => i.ContentType).SingleOrDefaultAsync(ct);
+            if (mime == null || !ReplyDbImage.IsGenericMime(mime)) continue;
+            try
+            {
+                _ = await ReadReplyAsync(db, quote.Id, file.Url!, false, ct);
+                return true;
+            }
+            catch (MockupDiagnosticException) { /* Still invalid, check any other verified candidate. */ }
+        }
+        return false;
+    }
+
+    public sealed record PreparedSource(string Url, SourcePreprocessor.Result Source);
+
+    // A candidate may fail local validation without invalidating other verified images.
+    // Database/timeout/cancellation and unexpected failures still propagate; no HTTP fallback.
+    public static async Task<List<PreparedSource>> PrepareReplyCandidatesAsync(CrmDbContext db, long quoteId,
+        IReadOnlyList<QuoteFileRecord> candidates, Action<string> setStep, Action<MockupDiagnosticException> rejected, CancellationToken ct)
+    {
+        var prepared = new List<PreparedSource>();
+        foreach (var candidate in candidates)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                setStep("source-download");
+                var image = await ReadReplyAsync(db, quoteId, candidate.Url!, false, ct);
+                setStep("source-prepare");
+                prepared.Add(new(candidate.Url!, SourcePreprocessor.Prepare(image.Bytes)));
+            }
+            catch (MockupDiagnosticException ex) when (ex.Step is "source-download" or "source-prepare")
+            {
+                rejected(ex);
+            }
+        }
+        return prepared;
     }
 
     private static bool ReferenceAllowed(string? serializedRefs, long id)
