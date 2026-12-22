@@ -74,19 +74,29 @@ public static class SourcePreprocessor
         }
         return bytes.ToArray();
     }
-    public static Result Prepare(byte[] bytes)
+    public static Result Prepare(byte[] bytes, string? expectedFormat = null)
     {
         if (bytes.Length == 0) throw new MockupDiagnosticException("source-prepare", "source", "empty_bytes");
         if (bytes.Length > SourceConverter.MaxInputBytes) throw new MockupDiagnosticException("source-prepare", "source", "byte_limit");
-        if (SourceConverter.Sniff(bytes, null) is not ("png" or "jpg" or "webp"))
+        var format = SourceConverter.Sniff(bytes, null);
+        if (!SourceImageFormats.Supported(format))
             throw new MockupDiagnosticException("source-prepare", "source", "unsupported_raster");
+        if (expectedFormat != null && expectedFormat != format)
+            throw new MockupDiagnosticException("source-prepare", "source", "source_format_mismatch");
+        if (format == "svg")
+        {
+            try { bytes = SourceImageFormats.PrepareSvg(bytes); }
+            catch (Exception ex) when (ex is System.Xml.XmlException or InvalidDataException)
+            { throw new MockupDiagnosticException("source-prepare", "source", "unsafe_svg", ex); }
+        }
         try
         {
+            var settings = new MagickReadSettings { Format = SourceImageFormats.Codec(format), FrameIndex = 0, FrameCount = 1 };
             using var info = new MagickImage();
-            info.Ping(bytes);
+            info.Ping(bytes, settings);
             if (info.Width < 32 || info.Height < 32 || (long)info.Width * info.Height > 40_000_000)
                 throw new MockupDiagnosticException("source-prepare", "source", "dimensions");
-            using var decoded = new MagickImage(bytes, new MagickReadSettings { FrameCount = 1 });
+            using var decoded = new MagickImage(bytes, settings);
             if (decoded.Width < 32 || decoded.Height < 32 || (long)decoded.Width * decoded.Height > 40_000_000)
                 throw new MockupDiagnosticException("source-prepare", "source", "dimensions");
             decoded.AutoOrient();
