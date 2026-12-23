@@ -1,3 +1,6 @@
+using System.Text;
+using ImageMagick;
+using ShopifyCrm.Models;
 using System.Text.Json;
 using ShopifyCrm.Services;
 
@@ -69,3 +72,34 @@ foreach (var size in new[] { 25, 45, 55, 71 })
 Check(MockupPolicy.ParseRequestedSize("25 in") == 25m, "Raw requested size preserved");
 Check(MockupPolicy.ExpectedSize(MockupPolicy.WithClassifiedSize("[CNS-REQUESTEDSIZE] 45\n", "custom")) == 47, "Custom nearest size");
 Check(ProductPricingPolicy.GetSizeLabel("text", 50) == "50in | 125cm", "Text centimeter label");
+
+ // No provider calls: exercise eligibility, decoding and normalized PNG bytes.
+var svg = Encoding.UTF8.GetBytes("""<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><rect x="10" y="10" width="100" height="100" fill="#123456"/></svg>""");
+foreach (var ext in new[] { "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "avif", "heic", "heif", "svg", "ico", "psd" })
+{
+    var sourceFile = new QuoteFileRecord { Kind = "customer_upload", OriginalFilename = $"logo.{ext}", Url = $"https://example.invalid/logo.{ext}" };
+    Check(MockupPolicy.Eligible(sourceFile), $"Supported source: {ext}");
+}
+var svgFile = new QuoteFileRecord { Kind = "customer_upload", OriginalFilename = "logo.svg", Url = "https://example.invalid/logo.svg" };
+Check(QuoteListDisplay.ImageUrl(svgFile) == null, "Raw SVG is not a browser preview");
+Check(SourceConverter.Sniff(svg, null) == "svg", "SVG detected from content");
+Check(SourceConverter.Sniff(SourcePreprocessor.Prepare(svg, "svg").Png, null) == "png", "SVG normalized to PNG");
+using (var sample = new MagickImage(MagickColors.Blue, 128, 128))
+    foreach (var format in new[] { "png", "jpg", "webp", "gif", "bmp", "tiff", "ico", "psd" })
+    {
+        var input = sample.ToByteArray(SourceImageFormats.Codec(format));
+        Check(SourceConverter.Sniff(input, null) == format, $"Sniff {format}");
+        Check(SourceConverter.Sniff(SourcePreprocessor.Prepare(input, format).Png, null) == "png", $"Decode {format}");
+    }
+void RejectSource(byte[] bytes, string expected, string rule)
+{
+    try { SourcePreprocessor.Prepare(bytes, expected); }
+    catch (MockupDiagnosticException ex) when (ex.Rule == rule) { return; }
+    throw new InvalidOperationException("Expected source rejection: " + rule);
+}
+RejectSource(svg, "png", "source_format_mismatch");
+RejectSource(Encoding.UTF8.GetBytes("""<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><use href="https://example.invalid/logo.svg#x"/></svg>"""), "svg", "unsafe_svg");
+RejectSource(Encoding.UTF8.GetBytes("""<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><script>bad()</script></svg>"""), "svg", "unsafe_svg");
+RejectSource(Encoding.UTF8.GetBytes("""<!DOCTYPE svg [<!ENTITY x "bad">]><svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"/>"""), "svg", "unsupported_raster");
+RejectSource(Encoding.ASCII.GetBytes("%PDF-1.7"), "pdf", "unsupported_raster");
+Console.WriteLine("Expanded source image format checks passed.");

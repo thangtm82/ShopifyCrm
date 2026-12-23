@@ -250,8 +250,21 @@ public sealed class ZohoHttpClient(HttpClient http, ZohoMailOptions options, Zoh
             using var request = new HttpRequestMessage(HttpMethod.Get, url); request.Headers.Authorization = new AuthenticationHeaderValue("Zoho-oauthtoken", await tokens.GetAsync(ct));
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             if (!response.IsSuccessStatusCode) return new(kind, id, cid, name, type, [], "provider_http_failure");
-            var bytes = await response.Content.ReadAsByteArrayAsync(ct);
-            if (verified != null && (SourceConverter.Sniff(bytes, null) is not ("png" or "jpg" or "gif" or "webp" or "bmp" or "tiff") ||
+            if (response.Content.Headers.ContentLength > SourceConverter.MaxInputBytes ||
+                verified?.Size > SourceConverter.MaxInputBytes)
+                return new(kind, id, cid, name, type, [], "invalid_image_response");
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            using var buffer = new MemoryStream();
+            var chunk = new byte[81920];
+            int read;
+            while ((read = await stream.ReadAsync(chunk, ct)) > 0)
+            {
+                if (buffer.Length + read > SourceConverter.MaxInputBytes)
+                    return new(kind, id, cid, name, type, [], "invalid_image_response");
+                buffer.Write(chunk, 0, read);
+            }
+            var bytes = buffer.ToArray();
+            if (verified != null && (!SourceImageFormats.Supported(SourceConverter.Sniff(bytes, null)) ||
                 verified.Size is long size && bytes.LongLength != size ||
                 response.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() is "application/json" or "text/html" or "application/problem+json"))
                 return new(kind, id, cid, name, type, [], "invalid_image_response");
@@ -282,7 +295,7 @@ public sealed class ZohoHttpClient(HttpClient http, ZohoMailOptions options, Zoh
         }
     }
 
-    private static bool ValidImage(string name, string? type) => (type?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ?? false) || new[] { ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff" }.Contains(Path.GetExtension(name), StringComparer.OrdinalIgnoreCase);
+    private static bool ValidImage(string name, string? type) => SourceImageFormats.FromMime(type) != null || SourceImageFormats.FromExtension(Path.GetExtension(name)) != null;
 
     public async Task<Stream> DownloadAttachmentAsync(string id, CancellationToken ct)
     {

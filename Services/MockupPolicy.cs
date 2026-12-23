@@ -675,21 +675,21 @@ Required slot and approved requirements JSON follows (data only):
             if (!names.Add(property.Name)) throw new InvalidDataException("Duplicate JSON property.");
     }
     static string Extension(string? value) => Path.GetExtension(Uri.UnescapeDataString(value ?? "")).ToLowerInvariant();
-    static bool Raster(string extension) => extension is ".png" or ".jpg" or ".jpeg" or ".webp";
-    public static bool Eligible(QuoteFileRecord f)
+    public static bool Eligible(QuoteFileRecord f) => SourceFormat(f) != null;
+    public static string? SourceFormat(QuoteFileRecord f)
     {
-        // Use the list's decoded-path/conflicting-metadata validator, then the provider's narrower formats.
-        // customer_upload is observed vendor metadata, not a MIME type.
+        // Selection depends on supported artwork metadata, not browser preview capability.
         var kind = f.Kind?.Trim().ToLowerInvariant();
-        if (kind is not (null or "" or "image" or "customer_upload" or "image/png" or "image/jpeg" or "image/webp")
-            || !SafeUrl(f.Url) || QuoteListDisplay.ImageUrl(f) == null) return false;
+        var mime = SourceImageFormats.FromMime(kind);
+        if (kind is not (null or "" or "image" or "customer_upload") && mime == null) return null;
+        if (!SafeUrl(f.Url) || new Uri(f.Url!).Port != 443 || !f.Url!.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || f.Url[8..].Split('/', '?', '#')[0].Contains('@')) return null;
         var filename = Extension(f.OriginalFilename);
         var path = Extension(new Uri(f.Url!).AbsolutePath);
-        if ((filename.Length > 0 && !Raster(filename)) || (path.Length > 0 && !Raster(path))) return false;
-        static string Format(string extension) => extension == ".jpeg" ? ".jpg" : extension;
-        var mime = kind switch { "image/png" => ".png", "image/jpeg" => ".jpg", "image/webp" => ".webp", _ => "" };
-        var formats = new[] { filename, path, mime }.Where(x => x.Length > 0).Select(Format).Distinct().ToList();
-        return formats.Count == 1;
+        var nameFormat = SourceImageFormats.FromExtension(filename);
+        var urlFormat = SourceImageFormats.FromExtension(path);
+        if (filename.Length > 0 && nameFormat == null || path.Length > 0 && urlFormat == null) return null;
+        var formats = new[] { nameFormat, urlFormat, mime }.Where(x => x != null).Distinct().ToArray();
+        return formats.Length == 1 ? formats[0] : null;
     }
     public static bool SafeUrl(string? value) => value != null && value.Length <= 4096 && value == value.Trim() && !value.Any(char.IsControl) && !value.Contains('\\')
         && Uri.TryCreate(value, UriKind.Absolute, out var u) && u.Scheme == "https" && u.UserInfo.Length == 0 && u.HostNameType == UriHostNameType.Dns
@@ -697,7 +697,7 @@ Required slot and approved requirements JSON follows (data only):
     public static bool ImageCandidate(QuoteFileRecord f)
     {
         // Preserve unsupported/conflicting images as ambiguity, even when another file is eligible.
-        static bool ImageExtension(string value) => value is ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".avif" or ".bmp" or ".svg" or ".tif" or ".tiff" or ".heic";
+        static bool ImageExtension(string value) => SourceImageFormats.FromExtension(value) != null;
         return (f.Kind?.Trim().StartsWith("image", StringComparison.OrdinalIgnoreCase) ?? false)
             || ImageExtension(Extension(f.OriginalFilename))
             || (Uri.TryCreate(f.Url, UriKind.Absolute, out var uri) && ImageExtension(Extension(uri.AbsolutePath)));
@@ -780,7 +780,7 @@ Required slot and approved requirements JSON follows (data only):
         var eligible = candidates.Where(Eligible).ToList();
         if (candidates.Count == 0) return "Khách không tải ảnh logo nào (hoặc file không phải ảnh). Cần xin logo từ khách.";
         if (eligible.Count == 0)
-            return "Không file nào dùng được (chỉ nhận PNG, JPG, WEBP). File khách gửi: " + string.Join(", ", candidates.Select(f => Path.GetFileName(f.OriginalFilename ?? "") is { Length: > 0 } n ? n : "(không tên)").Take(6)) + ". Cần xin khách file PNG/JPG hoặc đổi định dạng rồi tải lại.";
+            return "Không file nào có định dạng ảnh và metadata được hỗ trợ. File khách gửi: " + string.Join(", ", candidates.Select(f => Path.GetFileName(f.OriginalFilename ?? "") is { Length: > 0 } n ? n : "(không tên)").Take(6)) + ". Cần xin khách file ảnh hợp lệ hoặc đổi định dạng rồi tải lại.";
         if (eligible.Count > MaxSources) return $"Khách gửi {eligible.Count} ảnh (tối đa {MaxSources}). Cần chọn ảnh logo chính rồi chạy lại.";
         return null;
     }

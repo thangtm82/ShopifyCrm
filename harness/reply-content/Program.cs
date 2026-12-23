@@ -369,6 +369,25 @@ var original = new QuoteRecord { ExternalId = 12345, Object = "quote", Type = "c
 Check(MockupPolicy.CanAutoEnqueue(original, DateTime.UtcNow) && MockupPolicy.Sources(original).Count == 1, "original HTTPS quote behavior retained");
 Check(ReplyQuoteMapper.Sender("customer@example.invalid") == ("", "", "customer@example.invalid"), "sender email can be mapped without names");
 
+var svgBytes = Encoding.UTF8.GetBytes("""<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><rect x="10" y="10" width="100" height="100" fill="#123456"/></svg>""");
+var svgService = new ReplyMessageAnalysis(factory, new ReplyTestMail(plainReply,
+    [reference with { Id = "svg-logo", FileName = "logo.svg", ContentType = "application/octet-stream", Content = svgBytes }]),
+    mailOptions, new ReplyTestAi(Change("DESIGN_CHANGE", request), request));
+var svgAccepted = await svgService.AcceptAsync(inbound with { MessageId = "1007" }, ct) ?? throw new InvalidOperationException();
+Check(await svgService.AnalyzeAsync(svgAccepted.Id, ct), "SVG reply creates mapped quote");
+await using (var db = factory.CreateDbContext())
+{
+    var quote = await db.Quotes.Include(q => q.Files).SingleAsync(q => q.RequoteIdempotencyKey == QuoteRecord.ReplyRequoteKeyPrefix + svgAccepted.Id);
+    var files = MockupPolicy.Sources(quote);
+    Check(files.Count == 1 && MockupPolicy.CanAutoEnqueue(quote, DateTime.UtcNow), "SVG mapped metadata enqueues");
+    var raw = await QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, files[0].Url!, false, ct);
+    Check(raw.Bytes.SequenceEqual(svgBytes) && raw.ContentType == "image/svg+xml", "SVG original bytes preserved");
+    var preview = await QuoteImageSourceResolver.ReadReplyAsync(db, quote.Id, files[0].Url!, true, ct);
+    Check(preview.ContentType == "image/png" && SourceConverter.Sniff(preview.Bytes, null) == "png", "SVG preview rasterized safely");
+    var prepared = await QuoteImageSourceResolver.PrepareReplyCandidatesAsync(db, quote.Id, files, _ => { },
+        ex => throw new InvalidOperationException("SVG source rejected: " + ex.Rule), ct);
+    Check(prepared.Count == 1 && SourceConverter.Sniff(prepared[0].Source.Png, null) == "png", "SVG candidate becomes PNG");
+}
 Console.WriteLine("ReplyContent checks passed.");
 
 static async Task RejectRuleAsync(Func<Task> action, string rule, string label)
