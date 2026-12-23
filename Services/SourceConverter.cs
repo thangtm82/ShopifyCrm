@@ -144,31 +144,30 @@ namespace ShopifyCrm.Services
             if (Ascii(0, "RIFF") && Ascii(8, "WEBP")) return "webp";
             if (Ascii(0, "GIF87a") || Ascii(0, "GIF89a")) return "gif";
             if (Ascii(0, "BM")) return "bmp";
-            if (At(0, 0x49, 0x49, 0x2A, 0x00) || At(0, 0x4D, 0x4D, 0x00, 0x2A)) return "tiff";
+            if (At(0, 0, 0, 1, 0)) return "ico";
+            if (Ascii(0, "8BPS") && At(4, 0, 1)) return "psd";
+            if (At(0, 0x49, 0x49, 0x2A, 0x00) || At(0, 0x4D, 0x4D, 0x00, 0x2A) || At(0, 0x49, 0x49, 0x2B, 0x00) || At(0, 0x4D, 0x4D, 0x00, 0x2B)) return "tiff";
 
             // ISO-BMFF is also used by MP4: do not classify every 'ftyp' as HEIC.
             if (d.Length >= 16 && Ascii(4, "ftyp"))
             {
+                var heif = false;
                 for (int offset = 8; offset + 4 <= Math.Min(d.Length, 64); offset += 4)
                 {
                     if (offset == 12) continue; // minor_version, not a brand
                     var brand = Encoding.ASCII.GetString(d, offset, 4);
                     if (brand is "avif" or "avis") return "avif";
                     if (brand is "heic" or "heix" or "hevc" or "hevx" or "heim" or "heis" or "mif1" or "msf1")
-                        return "heic";
+                        heif = true;
                 }
+                if (heif) return "heic";
             }
 
             if (Ascii(0, "%PDF")) return ext == ".ai" ? "ai" : "pdf";
             if (Ascii(0, "%!PS") || At(0, 0xC5, 0xD0, 0xD3, 0xC6))
                 return ext == ".ai" ? "ai-legacy" : "eps";
 
-            var head = Encoding.UTF8.GetString(d, 0, Math.Min(d.Length, 4096))
-                .TrimStart('\uFEFF', ' ', '\r', '\n', '\t');
-            if (head.StartsWith("<svg", StringComparison.OrdinalIgnoreCase) ||
-                (head.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase) &&
-                 head.Contains("<svg", StringComparison.OrdinalIgnoreCase)))
-                return "svg";
+            if (SourceImageFormats.IsSvg(d)) return "svg";
 
             return "unknown";
         }

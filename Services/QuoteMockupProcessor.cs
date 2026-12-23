@@ -122,7 +122,12 @@ public sealed class QuoteMockupProcessor(CrmDbContext db, OpenAIPrompt ai, Func<
                 {
                     var sourceBytes = await QuoteImageSourceResolver.ReadAsync(db, job.QuoteRecordId, doc.SourceUrl, sourcePort, ct);
                     setStep("source-prepare");
-                    source = SourcePreprocessor.Prepare(sourceBytes);
+                    var files = await db.Quotes.AsNoTracking().Where(q => q.Id == job.QuoteRecordId)
+                        .SelectMany(q => q.Files).ToListAsync(ct);
+                    var formats = files.Where(f => f.Url == doc.SourceUrl).Select(MockupPolicy.SourceFormat).Distinct().ToArray();
+                    if (formats.Length != 1 || formats[0] == null)
+                        throw new MockupDiagnosticException("source-prepare", "source", "source_format_mismatch");
+                    source = SourcePreprocessor.Prepare(sourceBytes, formats[0]);
                 }
                 doc.Notes = MockupPolicy.WithCopyMode(MockupPolicy.WithBacking(doc.Notes, "clear"));
                 if (source.Aspect is { } aspect) doc.Notes = MockupPolicy.WithAspect(doc.Notes, aspect);

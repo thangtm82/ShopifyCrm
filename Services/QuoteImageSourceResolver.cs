@@ -45,7 +45,7 @@ public static class QuoteImageSourceResolver
             throw Failure("reply_image_hash_mismatch");
 
         // Old stored Zoho attachments may have a generic MIME even when the bytes are
-        // genuine PNG/JPEG/WEBP. Infer only from the unchanged, hash-verified binary.
+        // genuine supported artwork. Infer only from the unchanged, hash-verified binary.
         // Specific conflicting types, unsupported signatures and filename mismatches fail.
         var actualFormat = SourceConverter.Sniff(row.Content, null);
         var mime = ReplyDbImage.NormalizeRasterMime(row.ContentType, actualFormat);
@@ -53,7 +53,11 @@ public static class QuoteImageSourceResolver
         if (ext == null) throw Failure("reply_image_invalid_mime");
         if (ext != ReplyDbImage.RasterExtension(reference.Filename) || "." + actualFormat != ext)
             throw Failure("reply_image_format_mismatch");
-        return new(row.Content, ext == ".jpg" ? "image/jpeg" : ext == ".png" ? "image/png" : "image/webp");
+        // The stored original stays immutable. UI previews of non-web-safe formats
+        // are PNG only, never raw SVG or other active markup.
+        if (displayOnly && actualFormat is not ("png" or "jpg" or "webp"))
+            return new(SourcePreprocessor.Prepare(row.Content, actualFormat).Png, "image/png");
+        return new(row.Content, SourceImageFormats.MimeFor(actualFormat)!);
     }
 
     // Only reopen an old integrity review if at least one generic-MIME file now
@@ -95,7 +99,7 @@ public static class QuoteImageSourceResolver
                 setStep("source-download");
                 var image = await ReadReplyAsync(db, quoteId, candidate.Url!, false, ct);
                 setStep("source-prepare");
-                prepared.Add(new(candidate.Url!, SourcePreprocessor.Prepare(image.Bytes)));
+                prepared.Add(new(candidate.Url!, SourcePreprocessor.Prepare(image.Bytes, SourceImageFormats.FromMime(image.ContentType))));
             }
             catch (MockupDiagnosticException ex) when (ex.Step is "source-download" or "source-prepare")
             {

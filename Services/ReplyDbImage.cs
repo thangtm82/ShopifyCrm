@@ -53,10 +53,7 @@ public sealed record ReplyDbImage(long Id, string Filename, string Sha256, bool 
     public static bool IsMappedQuote(QuoteRecord quote) => quote.IsReplyRequote && quote.Type == "re_design" &&
         TryMessageId(quote.RequoteIdempotencyKey, out _);
 
-    public static string? ExtensionForMime(string? mime) => mime?.Trim().ToLowerInvariant() switch
-    {
-        "image/png" => ".png", "image/jpeg" => ".jpg", "image/webp" => ".webp", _ => null
-    };
+    public static string? ExtensionForMime(string? mime) => SourceImageFormats.FromMime(mime) is { } format ? "." + format : null;
 
     public static bool IsGenericMime(string? mime) => string.IsNullOrWhiteSpace(mime) ||
         string.Equals(mime.Trim(), "application/octet-stream", StringComparison.OrdinalIgnoreCase);
@@ -64,18 +61,12 @@ public sealed record ReplyDbImage(long Id, string Filename, string Sha256, bool 
     // A generic transport MIME says nothing about the actual encoding. Only infer a
     // supported raster from magic bytes; never override a specific conflicting MIME.
     public static string NormalizeRasterMime(string? mime, string actualFormat) =>
-        IsGenericMime(mime) ? actualFormat switch
-        {
-            "png" => "image/png",
-            "jpg" => "image/jpeg",
-            "webp" => "image/webp",
-            _ => "application/octet-stream"
-        } : mime!;
+        IsGenericMime(mime) ? SourceImageFormats.MimeFor(actualFormat) ?? "application/octet-stream" : mime!;
 
     public static string RasterExtension(string? name)
     {
         var ext = Path.GetExtension(name ?? "").ToLowerInvariant();
-        return ext == ".jpeg" ? ".jpg" : ext;
+        return SourceImageFormats.FromExtension(ext) is { } format ? "." + format : ext;
     }
 
     public static bool Eligible(QuoteFileRecord file)
@@ -83,6 +74,6 @@ public sealed record ReplyDbImage(long Id, string Filename, string Sha256, bool 
         if (file.Kind != "customer_upload" || !TryParse(file.Url, out var source) || source == null) return false;
         var ext = RasterExtension(source.Filename);
         var original = RasterExtension(file.OriginalFilename);
-        return (ext is ".png" or ".jpg" or ".webp") && (original.Length == 0 || original == ext);
+        return SourceImageFormats.FromExtension(ext) != null && (original.Length == 0 || original == ext);
     }
 }
