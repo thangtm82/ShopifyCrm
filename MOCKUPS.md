@@ -1,3 +1,30 @@
+## Multipart image-edits provider (optional)
+
+The existing `QuoteImage:Provider` selector accepts `chatgpt` (unchanged default), `openai` (unchanged JSON/binary image generations) or `openai-edits` (new multipart endpoint). Configure the new provider independently of the `OpenAI` section used for logo classification, planning, and verification. Keep real API keys in user secrets or environment variables; do not commit them.
+
+```json
+{
+  "QuoteImage": {
+    "Provider": "openai-edits",
+    "Edits": {
+      "Endpoint": "http://localhost:3000/v1/images/edits",
+      "Model": "gpt-image-2.6",
+      "ApiKey": ""
+    }
+  }
+}
+```
+
+For local development, set the secret using `dotnet user-secrets set "QuoteImage:Edits:ApiKey" "<your-key>"` from the project directory. In deployment, set `QuoteImage__Edits__ApiKey` through the environment/secret manager. The endpoint defaults to the supplied local URL; the model defaults to `gpt-image-2.6`. HTTP is permitted only for loopback; remote endpoints must use HTTPS. If the app and gateway run on different machines or containers, localhost refers to the app's own host/network namespace. The new options are validated only when the new provider is selected. A restart applies configuration changes.
+
+The multipart request sends exactly `model`, `prompt`, and `image` (binary PNG, filename `reference.png`, MIME `image/png`), with a separate Bearer token. It reads one `data[0].b64_json` from JSON, validates the decoded PNG using the existing artifact validator, and returns the bytes without modifying them. Extra response fields like `created`, `revised_prompt` and `usage` are ignored. No new public controller route is exposed. Image 1, Image 2 and local Size Guide use the selected provider through the shared `IQuoteImagePort`. Existing source preparation, AI verification, product creation and failure handling are unchanged. HTTP failure, timeout or invalid output never triggers automatic retry or a provider fallback because a render may already have been billed. The timeout is 10 minutes and the response is bounded.
+
+Offline contract checks (no actual gateway calls):
+
+```powershell
+dotnet run --project harness/image-edits/ImageEditsChecks.csproj
+```
+
 ## Source image compatibility (Quote and Reply)
 
 The mockup source pipeline accepts PNG, JPEG, WebP, GIF, BMP, TIFF, AVIF, HEIC/HEIF, SVG, ICO and PSD when declared metadata and actual file bytes agree. The first frame/page (or the flattened PSD composite) is decoded with Magick.NET and normalized to PNG before planning or rendering. Native codec availability is required. Existing size, byte and HTTPS/network restrictions are unchanged; unsupported/corrupt images fail local validation rather than going to the image provider. SVG supports static artwork with bounded canvas, no DTD, scripts, external resources or nested use expansion; unsupported SVG constructs are rejected. Original Reply binary and its SHA-256 stay unchanged. Non-browser-safe Reply previews are rasterized to PNG; raw SVG is not embedded. PDF/AI/EPS are document formats and are not enabled in this source path. Existing jobs are not blindly reset or replayed by this change.

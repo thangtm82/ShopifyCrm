@@ -56,9 +56,11 @@ public sealed class ProductionQuoteImage : IQuoteImagePort
 {
     private readonly Func<byte[], string, CancellationToken, Task<byte[]>> chatGptGenerate;
     private readonly Func<byte[], string, CancellationToken, Task<byte[]>> openAiGenerate;
+    private readonly Func<byte[], string, CancellationToken, Task<byte[]>>? editsGenerate;
     private readonly QuoteImageOptions options;
 
-    public ProductionQuoteImage(Func<ChatGptPrompt> image, Func<OpenAIPrompt> openAi, QuoteImageOptions options)
+    public ProductionQuoteImage(Func<ChatGptPrompt> image, Func<OpenAIPrompt> openAi, QuoteImageOptions options,
+        Func<OpenAIImageEditsClient>? edits = null)
     {
         this.options = options;
         chatGptGenerate = async (source, prompt, ct) =>
@@ -69,13 +71,16 @@ public sealed class ProductionQuoteImage : IQuoteImagePort
             finally { File.Delete(path); }
         };
         openAiGenerate = (source, prompt, ct) => openAi().GenImageAsync(prompt, SourcePreprocessor.DataUri(source), ct);
+        if (edits != null) editsGenerate = (source, prompt, ct) => edits().GenerateAsync(source, prompt, ct);
     }
 
     public ProductionQuoteImage(Func<byte[], string, CancellationToken, Task<byte[]>> chatGptGenerate,
-        Func<byte[], string, CancellationToken, Task<byte[]>> openAiGenerate, QuoteImageOptions options)
+        Func<byte[], string, CancellationToken, Task<byte[]>> openAiGenerate, QuoteImageOptions options,
+        Func<byte[], string, CancellationToken, Task<byte[]>>? editsGenerate = null)
     {
         this.chatGptGenerate = chatGptGenerate;
         this.openAiGenerate = openAiGenerate;
+        this.editsGenerate = editsGenerate;
         this.options = options;
     }
 
@@ -85,26 +90,37 @@ public sealed class ProductionQuoteImage : IQuoteImagePort
         ArgumentException.ThrowIfNullOrWhiteSpace(prompt);
         options.Validate();
         ct.ThrowIfCancellationRequested();
-        return options.ValidatedProvider == QuoteImageProvider.OpenAi
-            ? await openAiGenerate(source, prompt, ct)
-            : await chatGptGenerate(source, prompt, ct);
+        // Explicit routing; never fall back to a second paid provider after a failure.
+        return options.ValidatedProvider switch
+        {
+            QuoteImageProvider.OpenAi => await openAiGenerate(source, prompt, ct),
+            QuoteImageProvider.OpenAiEdits => await (editsGenerate ?? throw new InvalidOperationException("Image edits provider is not registered."))(source, prompt, ct),
+            QuoteImageProvider.ChatGpt => await chatGptGenerate(source, prompt, ct),
+            _ => throw new InvalidOperationException("Unknown image provider.")
+        };
     }
 }
 
-public enum QuoteImageProvider { ChatGpt, OpenAi }
+public enum QuoteImageProvider { ChatGpt, OpenAi, OpenAiEdits }
 
 public sealed class QuoteImageOptions
 {
     public string Provider { get; set; } = "chatgpt";
+    public OpenAIImageEditsOptions Edits { get; set; } = new();
 
-    public QuoteImageProvider ValidatedProvider => Provider.Trim().ToLowerInvariant() switch
+    public QuoteImageProvider ValidatedProvider => Provider?.Trim().ToLowerInvariant() switch
     {
         "chatgpt" => QuoteImageProvider.ChatGpt,
         "openai" => QuoteImageProvider.OpenAi,
-        _ => throw new InvalidOperationException("QuoteImage:Provider must be 'chatgpt' or 'openai'.")
+        "openai-edits" => QuoteImageProvider.OpenAiEdits,
+        _ => throw new InvalidOperationException("QuoteImage:Provider must be 'chatgpt', 'openai' or 'openai-edits'.")
     };
 
-    public void Validate() => _ = ValidatedProvider;
+    public void Validate()
+    {
+        if (ValidatedProvider == QuoteImageProvider.OpenAiEdits)
+            _ = (Edits ?? throw new InvalidOperationException("QuoteImage:Edits is required.")).Validate();
+    }
 }
 
 public sealed class ProductionQuoteMail(ZohoMailSender mail) : IQuoteMailPort
@@ -135,7 +151,7 @@ public static class QuoteProcessorRegistration
         services.AddScoped<IQuoteAiPort, ProductionQuoteAi>();
         services.AddScoped<IQuoteImagePort>(sp => new ProductionQuoteImage(
             () => sp.GetRequiredService<ChatGptPrompt>(), () => sp.GetRequiredService<OpenAIPrompt>(),
-            sp.GetRequiredService<QuoteImageOptions>()));
+            sp.GetRequiredService<QuoteImageOptions>(), () => sp.GetRequiredService<OpenAIImageEditsClient>()));
         services.AddScoped<IQuoteMailPort, ProductionQuoteMail>();
         services.AddScoped<Func<ShopifyGraphQL>>(sp => sp.GetRequiredService<ShopifyGraphQL>);
         services.AddScoped<IQuoteShopifyPort>(sp => new ProductionQuoteShopify(sp.GetRequiredService<Func<ShopifyGraphQL>>()));

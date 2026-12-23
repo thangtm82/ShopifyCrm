@@ -85,6 +85,8 @@ try
     builder.Services.AddHttpClient<ShopifyGraphQL>()
         .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
     builder.Services.AddHttpClient<OpenAIPrompt>(client => client.Timeout = TimeSpan.FromSeconds(600));
+    builder.Services.AddHttpClient<OpenAIImageEditsClient>(client => client.Timeout = OpenAIImageEditsClient.RequestTimeout)
+        .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
     builder.Services.AddScoped<ChatGptPrompt>(_ =>
     {
         var cookiePath = Path.Combine(AppContext.BaseDirectory, "cookies.txt");
